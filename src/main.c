@@ -479,7 +479,7 @@ static void settings_open_osk(App *a, int target) {
     SettingsState *st = &a->settings;
     st->osk_target = target;
     st->osk_shift = st->osk_symbols = 0;
-    st->osk_sel = 2; /* first digit, past the arrows */
+    st->osk_sel = target == OSK_TIMEOUT ? 0 : 2; /* first digit, past any arrows */
     st->osk_back = 0;
     st->message[0] = '\0';
     if (target == OSK_TIMEOUT) {
