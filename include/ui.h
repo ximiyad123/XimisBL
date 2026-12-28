@@ -12,6 +12,7 @@
 #define UI_HIT_NONE (-1)
 #define UI_HIT_INFO (-2)
 #define UI_HIT_POWER (-3)
+#define UI_HIT_SETTINGS (-4)
 
 typedef struct {
     int W, H;
@@ -22,6 +23,7 @@ typedef struct {
     float brand_y, brand_size;
 
     XRect power_btn;        /* "Power Options", below the list */
+    XRect settings_btn;     /* "Settings", beside Power Options */
     XRect info_btn;         /* hit box (larger than drawn circle) */
     float info_cx, info_cy, info_r;
 
@@ -65,6 +67,8 @@ typedef struct {
     int power_menu;         /* cfg holds the Restart / Shut Down list */
     float info_press;       /* 0..1 info button pressed state */
     float back_press;       /* 0..1 info page back button pressed state */
+    float power_motion;     /* 0..1 Power Options selection animation */
+    float settings_motion;  /* 0..1 Settings selection animation */
     char clock[8];          /* "12:48" */
     char date[24];          /* "SAT 26 DEC" */
     char fw_vendor[64];
@@ -90,10 +94,16 @@ float ui_smoothstep(float t);
 
 /* Select the preset used by ui_layout and the renderers. */
 void ui_set_theme(int theme);
+int ui_theme(void);
 void ui_layout(int width, int height, Layout *L);
+void ui_draw_pointer(Gfx *g, const UiState *s, const Layout *L);
 
 /* ximi-crashdump theme (ui_crashdump.c). booting is NULL on the menu. */
 void crashdump_layout(int width, int height, Layout *L);
+float crashdump_unit(int width, int height);
+void crashdump_text(Gfx *g, float x, float y, const char *str, float scale, uint32_t rgb);
+/* Page and title block shared with Settings. Returns the top of the black strip. */
+float crashdump_header(Gfx *g, const UiState *s, const char *heading, int info);
 void crashdump_render(Gfx *g, const UiState *s, const Layout *L, const BootEntry *booting);
 void draw_icon(Gfx *g, IconId icon, float cx, float cy, float box, uint32_t rgb, uint32_t alpha);
 /* Returns the maximum scroll offset of the page. */
@@ -102,7 +112,11 @@ void crashdump_render_message(Gfx *g, const UiState *s, const char *title, const
                               const char *lines[], int line_count, const char *hint);
 
 /* Top-level screens */
+void ui_set_background_cache(uint32_t *pixels, int W, int H);
 void ui_render_background(Gfx *g, int W, int H);
+void ui_draw_button_pair(Gfx *g, const Layout *L, XRect r0, XRect r1, IconId i0, const char *l0,
+                         IconId i1, const char *l1, float m0, float m1, float dx0, float dx1,
+                         uint32_t a0, uint32_t a1);
 void ui_render_menu(Gfx *g, const UiState *s);
 void ui_render_info(Gfx *g, const UiState *s);
 void ui_render_message(Gfx *g, const UiState *s, const char *title, const char *subtitle,

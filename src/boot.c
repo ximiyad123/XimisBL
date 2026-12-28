@@ -71,6 +71,8 @@ void fw_console_print(const char *text) {
 /* ---- graphics ---------------------------------------------------------- */
 
 static void free_display_buffers(Fw *fw) {
+    if (fw->shadow) pool_free(fw, fw->shadow);
+    fw->shadow = NULL;
     if (fw->fb) { pool_free(fw, fw->fb); fw->fb = NULL; }
     if (fw->blt_buf) { pool_free(fw, fw->blt_buf); fw->blt_buf = NULL; }
     fw->fb_w = 0;
@@ -137,11 +139,14 @@ static int setup_display(Fw *fw, char *err, size_t errcap) {
         return 0;
     }
     xmemset(fw->fb, 0, (size_t)w * h * 4);
+    fw->shadow = pool_alloc(fw, (size_t)w * h * 4); /* optional */
+    fw->shadow_valid = 0;
     return 1;
 }
 
 void fw_refresh_display(Fw *fw) {
     /* Re-read the current mode after an external application has run. */
+    fw->shadow_valid = 0;
     if (!fw->gop || !fw->gop->Mode || !fw->gop->Mode->Info) return;
     EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *info = fw->gop->Mode->Info;
     if ((int)info->HorizontalResolution == fw->fb_w && (int)info->VerticalResolution == fw->fb_h &&
@@ -159,13 +164,34 @@ void fw_refresh_display(Fw *fw) {
     }
 }
 
+static int row_differs(const uint32_t *a, const uint32_t *b, int w) {
+    for (int x = 0; x < w; x++)
+        if (a[x] != b[x]) return 1;
+    return 0;
+}
+
 void fw_present(Fw *fw, const uint32_t *pixels, int w, int h) {
     if (!fw->gop || !pixels || w != fw->fb_w || h != fw->fb_h) return;
     /* Always go through Blt so the firmware tracks video damage and flushes it;
      * direct framebuffer writes leave stale artifacts on screen. Canonical
      * 0x00RRGGBB matches the byte order of EFI_GRAPHICS_OUTPUT_BLT_PIXEL. */
+    /* Full-screen Blts are slow on phones: send only the band of rows that changed. */
+    int y0 = 0, y1 = h;
+    size_t row = (size_t)w * 4;
+    if (fw->shadow) {
+        if (fw->shadow_valid) {
+            while (y0 < h && !row_differs(pixels + (size_t)y0 * w, fw->shadow + (size_t)y0 * w, w))
+                y0++;
+            while (y1 > y0 &&
+                   !row_differs(pixels + (size_t)(y1 - 1) * w, fw->shadow + (size_t)(y1 - 1) * w, w))
+                y1--;
+        }
+        if (y0 >= y1) return;
+        xmemcpy(fw->shadow + (size_t)y0 * w, pixels + (size_t)y0 * w, (size_t)(y1 - y0) * row);
+        fw->shadow_valid = 1;
+    }
     fw->gop->Blt(fw->gop, (EFI_GRAPHICS_OUTPUT_BLT_PIXEL *)(uintptr_t)pixels,
-                 EfiBltBufferToVideo, 0, 0, 0, 0, (UINTN)w, (UINTN)h, (UINTN)w * 4);
+                 EfiBltBufferToVideo, 0, (UINTN)y0, 0, (UINTN)y0, (UINTN)w, (UINTN)(y1 - y0), row);
 }
 
 /* ---- init -------------------------------------------------------------- */
@@ -376,6 +402,166 @@ int fw_load_config(Fw *fw, BootConfig *cfg, char *err, size_t errcap) {
     }
     config_resolve_default(cfg);
     return 0;
+}
+
+/* ---- configuration saving --------------------------------------------- */
+
+static void append_text(char *out, size_t cap, size_t *len, const char *text) {
+    size_t n = xstrlen(text);
+    if (*len + 1 < cap) {
+        size_t room = cap - 1 - *len;
+        if (n > room) n = room;
+        xmemcpy(out + *len, text, n);
+        *len += n;
+        out[*len] = '\0';
+    }
+}
+
+static void append_fmt(char *out, size_t cap, size_t *len, const char *fmt, ...) {
+    char tmp[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    xvsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    append_text(out, cap, len, tmp);
+}
+
+static EFI_STATUS write_file_on(Fw *fw, const char *ascii_path, const char *data, size_t len) {
+    if (!fw->cfg_fs) return EFI_NOT_READY;
+    EFI_FILE_PROTOCOL *root = NULL;
+    EFI_STATUS s = fw->cfg_fs->OpenVolume(fw->cfg_fs, &root);
+    if (EFI_ERROR(s) || !root) return s;
+    CHAR16 pathw[XBL_PATH_CAP];
+    ascii_to_utf16(pathw, sizeof(pathw) / sizeof(pathw[0]), ascii_path);
+    EFI_FILE_PROTOCOL *file = NULL;
+    s = root->Open(root, &file, pathw, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0);
+    if (EFI_ERROR(s) || !file) {
+        root->Close(root);
+        return s;
+    }
+    /* Delete and recreate so an older, longer file cannot leave trailing bytes. */
+    s = file->Delete(file);
+    if (EFI_ERROR(s)) {
+        file->Close(file);
+        root->Close(root);
+        return s;
+    }
+    file = NULL;
+    s = root->Open(root, &file, pathw, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0);
+    if (EFI_ERROR(s) || !file) {
+        root->Close(root);
+        return s;
+    }
+    const char *p = data;
+    UINTN remaining = (UINTN)len;
+    while (remaining > 0) {
+        UINTN chunk = remaining;
+        s = file->Write(file, &chunk, (VOID *)p);
+        if (EFI_ERROR(s) || chunk == 0) break;
+        p += chunk;
+        remaining -= chunk;
+    }
+    if (!EFI_ERROR(s)) {
+        s = file->Flush(file);
+    }
+    file->Close(file);
+    root->Close(root);
+    return s;
+}
+
+int fw_save_config(Fw *fw, const BootConfig *cfg, char *err, size_t errcap) {
+    static char text[65536];
+    size_t len = 0;
+    text[0] = '\0';
+    const char *def = cfg->default_name[0] ? cfg->default_name : "";
+    if (!def[0] && cfg->entry_count > 0 && cfg->default_index >= 0 &&
+        cfg->default_index < cfg->entry_count) {
+        def = cfg->entries[cfg->default_index].name;
+    }
+    append_fmt(text, sizeof(text), &len,
+               "[ximisbl]\n"
+               "# Seconds before the default entry boots. 0 disables auto-boot.\n"
+               "timeout = %d\n"
+               "# Theme preset: monochrome (default) or ximi-crashdump\n"
+               "theme = %s\n"
+               "# Must match an entry's name.\n"
+               "default = %s\n",
+               cfg->timeout_seconds,
+               cfg->theme == XBL_THEME_XIMI_CRASHDUMP ? "ximi-crashdump" : "monochrome",
+               def);
+    EFI_STATUS s1 = write_file_on(fw, "\\XimisBL\\config.ini", text, len);
+    if (EFI_ERROR(s1)) {
+        xsnprintf(err, errcap, "Could not write config.ini (status 0x%llx).", (unsigned long long)s1);
+        return 1;
+    }
+
+    len = 0;
+    text[0] = '\0';
+    append_text(text, sizeof(text), &len,
+                "# Boot entries managed from the Settings page.\n");
+    for (int i = 0; i < cfg->entry_count; i++) {
+        const BootEntry *e = &cfg->entries[i];
+        const char *ic = e->icon_name[0] ? e->icon_name : icon_name(e->icon);
+        append_fmt(text, sizeof(text), &len, "\n[entry]\nname = %s\nicon = %s\npath = %s\ncmdline = %s\n",
+                   e->name, ic, e->path, e->cmdline);
+    }
+    EFI_STATUS s2 = write_file_on(fw, "\\XimisBL\\entries.ini", text, len);
+    if (EFI_ERROR(s2)) {
+        xsnprintf(err, errcap, "Could not write entries.ini (status 0x%llx).", (unsigned long long)s2);
+        return 1;
+    }
+    return 0;
+}
+
+static void scan_efi_dir(Fw *fw, EFI_FILE_PROTOCOL *dir, const char *prefix,
+                         char paths[][XBL_PATH_CAP], int max_paths, int *count, int depth) {
+    (void)fw;
+    UINT64 info_buf[128];
+    for (;;) {
+        UINTN size = sizeof(info_buf);
+        if (EFI_ERROR(dir->Read(dir, &size, info_buf)) || size == 0) break;
+        EFI_FILE_INFO *fi = (EFI_FILE_INFO *)info_buf;
+        char name[192];
+        xutf16_to_ascii(name, sizeof(name), fi->FileName);
+        if (!name[0] || xstrcmp(name, ".") == 0 || xstrcmp(name, "..") == 0) continue;
+        char path[XBL_PATH_CAP];
+        if (prefix[0]) xsnprintf(path, sizeof(path), "%s\\%s", prefix, name);
+        else xsnprintf(path, sizeof(path), "\\%s", name);
+        if (fi->Attribute & 0x10) {
+            if (depth < 7) {
+                EFI_FILE_PROTOCOL *sub = NULL;
+                if (!EFI_ERROR(dir->Open(dir, &sub, fi->FileName, EFI_FILE_MODE_READ, 0)) && sub) {
+                    scan_efi_dir(fw, sub, path, paths, max_paths, count, depth + 1);
+                    sub->Close(sub);
+                }
+            }
+        } else if (xendswith_ci(name, ".efi")) {
+            if (*count < max_paths) {
+                xstrlcpy(paths[*count], path, XBL_PATH_CAP);
+                (*count)++;
+            }
+        }
+    }
+}
+
+int fw_list_efi(Fw *fw, char paths[][XBL_PATH_CAP], int max_paths) {
+    if (!fw->cfg_fs || !paths || max_paths <= 0) return 0;
+    EFI_FILE_PROTOCOL *root = NULL;
+    if (EFI_ERROR(fw->cfg_fs->OpenVolume(fw->cfg_fs, &root)) || !root) return 0;
+    int count = 0;
+    scan_efi_dir(fw, root, "", paths, max_paths, &count, 0);
+    root->Close(root);
+    for (int i = 1; i < count; i++) {
+        char key[XBL_PATH_CAP];
+        xstrlcpy(key, paths[i], sizeof(key));
+        int j = i;
+        while (j > 0 && xstrcasecmp(paths[j - 1], key) > 0) {
+            xstrlcpy(paths[j], paths[j - 1], XBL_PATH_CAP);
+            j--;
+        }
+        xstrlcpy(paths[j], key, XBL_PATH_CAP);
+    }
+    return count;
 }
 
 /* ---- input polling ----------------------------------------------------- */

@@ -1,6 +1,7 @@
 /* Ximi's Bootloader - entry point and event loop */
 #include "boot.h"
 #include "ui.h"
+#include "settings.h"
 #include "util.h"
 
 #ifdef XIMI_FREESTANDING
@@ -12,15 +13,18 @@ int _fltused = 0; /* referenced by PE/COFF builds that use floating point */
 
 #define SCAN_UP 0x01
 #define SCAN_DOWN 0x02
+#define SCAN_RIGHT 0x03
+#define SCAN_LEFT 0x04
 #define SCAN_HOME 0x05
 #define SCAN_END 0x06
 #define SCAN_PAGE_UP 0x09
 #define SCAN_PAGE_DOWN 0x0A
 #define SCAN_F1 0x0B
+#define SCAN_F2 0x0C
 #define SCAN_ESC 0x17
 #define SCAN_SUSPEND 0x102 /* power button on some phones */
 
-enum { SCR_MENU, SCR_INFO, SCR_BOOT, SCR_MESSAGE };
+enum { SCR_MENU, SCR_INFO, SCR_BOOT, SCR_MESSAGE, SCR_SETTINGS };
 
 typedef struct {
     Fw fw;
@@ -42,11 +46,15 @@ typedef struct {
     int down_hit;
     int dragging;
     float down_y, last_y;
+    int set_down_kind, set_down_index;
+    float set_drag_scroll;
 
     /* message screen */
     const char *msg_title, *msg_subtitle, *msg_hint;
     char msg_err[192];
     char msg_detail[320];
+
+    SettingsState settings;
 } App;
 
 static BootConfig g_cfg;
@@ -64,6 +72,7 @@ static void set_screen(App *a, int screen) {
     a->screen_start = fw_time_us();
     a->dirty = 1;
     a->down_hit = UI_HIT_NONE;
+    a->set_down_kind = SET_HIT_NONE;
     a->dragging = 0;
     a->enter_at = 0;
     a->ui.info_press = a->ui.back_press = 0.0f;
@@ -76,6 +85,8 @@ static void cancel_timeout(App *a) {
     }
 }
 
+static void open_settings(App *a);
+
 static float max_list_scroll(const App *a) {
     int m = a->ui.cfg->entry_count - a->L.visible_rows;
     return m > 0 ? (float)m : 0.0f;
@@ -83,7 +94,7 @@ static float max_list_scroll(const App *a) {
 
 static void select_entry(App *a, int idx) {
     int count = a->ui.cfg->entry_count;
-    int n = count + (a->ui.power_menu ? 0 : 1); /* + the Power Options button */
+    int n = count + (a->ui.power_menu ? 0 : 2); /* + Power Options and Settings */
     if (n <= 0) return;
     a->ui.selected = ((idx % n) + n) % n;
     a->dirty = 1;
@@ -122,7 +133,20 @@ static void update_clock(App *a) {
     a->dirty = 1;
 }
 
+static void update_background_cache(App *a) {
+    static VOID *cache;
+    static int cw, ch;
+    if (cache && cw == a->fw.fb_w && ch == a->fw.fb_h) return;
+    if (cache) a->fw.bs->FreePool(cache);
+    cache = NULL;
+    cw = a->fw.fb_w;
+    ch = a->fw.fb_h;
+    if (EFI_ERROR(a->fw.bs->AllocatePool(EfiLoaderData, (UINTN)cw * ch * 4, &cache))) cache = NULL;
+    ui_set_background_cache(cache, cw, ch);
+}
+
 static void update_display_info(App *a) {
+    update_background_cache(a);
     a->ui.W = a->fw.fb_w;
     a->ui.H = a->fw.fb_h;
     ui_layout(a->ui.W, a->ui.H, &a->L);
@@ -258,7 +282,7 @@ static void load_config(App *a) {
             xstrlcpy(a->msg_detail, g_cfg.issues[0], sizeof(a->msg_detail));
         show_message(a, rc == 2 ? "No boot entries" : "Configuration missing",
                      "Ximi's Bootloader needs its configuration files before it can show the boot menu.",
-                     "R / TAP  RETRY    ESC  EXIT");
+                     "TAP TO RETRY");
         return;
     }
     a->ui.selected = g_cfg.default_index;
@@ -270,6 +294,7 @@ static void load_config(App *a) {
     a->ui.timeout_remaining = (float)g_cfg.timeout_seconds;
     a->ui.timeout_running = g_cfg.timeout_seconds > 0;
     a->ui.entrance = 0.0f;
+    a->ui.power_motion = a->ui.settings_motion = 0.0f;
     set_screen(a, SCR_MENU);
 }
 
@@ -282,6 +307,7 @@ static void show_list(App *a, const BootConfig *cfg, int power, int selected) {
     select_entry(a, selected);
     a->ui.scroll = a->scroll_target;
     a->ui.entrance = 0.0f;
+    a->ui.power_motion = a->ui.settings_motion = 0.0f;
     set_screen(a, SCR_MENU);
 }
 
@@ -317,10 +343,15 @@ static void start_boot(App *a) {
         power_action(a);
         return;
     }
-    if (a->ui.selected >= g_cfg.entry_count) {
+    if (a->ui.selected == g_cfg.entry_count) {
         enter_power(a);
         return;
     }
+    if (a->ui.selected == g_cfg.entry_count + 1) {
+        open_settings(a);
+        return;
+    }
+    if (a->ui.selected > g_cfg.entry_count) a->ui.selected = 0;
     a->ui.pointer_visible = 0;
     set_screen(a, SCR_BOOT);
 }
@@ -350,9 +381,541 @@ static void enter_menu(App *a) {
 }
 
 static void open_info(App *a) {
+    if (a->ui.power_menu) return; /* no Information in Power Options */
     if (a->ui.selected >= a->ui.cfg->entry_count) a->ui.selected = 0;
     a->ui.info_scroll = 0.0f;
+    a->ui.entrance = 0.0f;
     set_screen(a, SCR_INFO);
+}
+
+/* ---- settings ---------------------------------------------------------- */
+
+static int settings_visible_rows(const App *a) {
+    Layout L;
+    ui_settings_layout(a->ui.W, a->ui.H, &L);
+    return L.visible_rows;
+}
+
+/* Keep a selected row on screen; the bottom buttons never scroll the list. */
+static void settings_fix_scroll(int sel, int rows, int *scroll) {
+    int visible = settings_visible_rows(&g_app);
+    int max = rows > visible ? rows - visible : 0;
+    if (sel < rows) {
+        if (sel < *scroll) *scroll = sel;
+        if (sel >= *scroll + visible) *scroll = sel - visible + 1;
+    }
+    if (*scroll > max) *scroll = max;
+    if (*scroll < 0) *scroll = 0;
+}
+
+static void draft_sync_default(BootConfig *d) {
+    if (d->entry_count <= 0) {
+        d->default_index = 0;
+        d->default_name[0] = '\0';
+        return;
+    }
+    if (d->default_index < 0) d->default_index = 0;
+    if (d->default_index >= d->entry_count) d->default_index = d->entry_count - 1;
+    xstrlcpy(d->default_name, d->entries[d->default_index].name, sizeof(d->default_name));
+}
+
+static void settings_set_message(SettingsState *st, const char *msg) {
+    xstrlcpy(st->message, msg, sizeof(st->message));
+}
+
+static const IconId kEntryIcons[] = {
+    ICON_ANDROID, ICON_WINDOWS, ICON_LINUX, ICON_TWRP,
+    ICON_QUESTION, ICON_EXIT, ICON_MORE, ICON_INFO
+};
+
+static void settings_cycle_icon(BootEntry *e, int dir) {
+    int n = (int)(sizeof(kEntryIcons) / sizeof(kEntryIcons[0]));
+    int cur = 0;
+    for (int i = 0; i < n; i++) {
+        if (kEntryIcons[i] == e->icon) { cur = i; break; }
+    }
+    cur = (cur + dir) % n;
+    if (cur < 0) cur += n;
+    e->icon = kEntryIcons[cur];
+    xstrlcpy(e->icon_name, icon_name(e->icon), sizeof(e->icon_name));
+}
+
+static void settings_cycle_default(SettingsState *st, int dir) {
+    BootConfig *d = &st->draft;
+    if (d->entry_count <= 0) return;
+    int i = d->default_index + dir;
+    if (i < 0) i = d->entry_count - 1;
+    if (i >= d->entry_count) i = 0;
+    d->default_index = i;
+    draft_sync_default(d);
+    settings_set_message(st, "Press Save to apply");
+}
+
+static void settings_cycle_theme(SettingsState *st) {
+    st->draft.theme = st->draft.theme == XBL_THEME_XIMI_CRASHDUMP
+                          ? XBL_THEME_MONOCHROME
+                          : XBL_THEME_XIMI_CRASHDUMP;
+    settings_set_message(st, "Press Save to apply");
+}
+
+static void settings_open_edit(App *a, int idx) {
+    SettingsState *st = &a->settings;
+    st->edit_index = idx;
+    st->edit_sel = 0;
+    st->edit_scroll = 0;
+    st->message[0] = '\0';
+    if (idx >= 0 && idx < st->draft.entry_count) {
+        xmemcpy(&st->entry_draft, &st->draft.entries[idx], sizeof(BootEntry));
+    } else {
+        xmemset(&st->entry_draft, 0, sizeof(BootEntry));
+        st->entry_draft.icon = ICON_QUESTION;
+        xstrlcpy(st->entry_draft.icon_name, icon_name(ICON_QUESTION),
+                 sizeof(st->entry_draft.icon_name));
+    }
+    st->page = SET_PAGE_EDIT;
+}
+
+static void settings_open_osk(App *a, int target) {
+    SettingsState *st = &a->settings;
+    st->osk_target = target;
+    st->osk_shift = st->osk_symbols = 0;
+    st->osk_sel = 0;
+    st->message[0] = '\0';
+    if (target == OSK_TIMEOUT) {
+        xsnprintf(st->osk_buf, sizeof(st->osk_buf), "%d", st->draft.timeout_seconds);
+        st->osk_cap = 4;
+    } else if (target == OSK_NAME) {
+        xstrlcpy(st->osk_buf, st->entry_draft.name, sizeof(st->osk_buf));
+        st->osk_cap = XBL_NAME_CAP - 1;
+    } else {
+        xstrlcpy(st->osk_buf, st->entry_draft.cmdline, sizeof(st->osk_buf));
+        st->osk_cap = XBL_CMDLINE_CAP - 1;
+    }
+    st->osk_len = (int)xstrlen(st->osk_buf);
+    st->page = SET_PAGE_OSK;
+}
+
+static void osk_putc(SettingsState *st, char c) {
+    if (st->osk_target == OSK_TIMEOUT && (c < '0' || c > '9')) return;
+    if (st->osk_len >= st->osk_cap) return;
+    st->osk_buf[st->osk_len++] = c;
+    st->osk_buf[st->osk_len] = '\0';
+}
+
+static void osk_backspace(SettingsState *st) {
+    if (st->osk_len > 0) {
+        st->osk_len--;
+        st->osk_buf[st->osk_len] = '\0';
+    }
+}
+
+static void settings_osk_done(App *a) {
+    SettingsState *st = &a->settings;
+    if (st->osk_target == OSK_TIMEOUT) {
+        int v = 0;
+        if (!xparse_int(st->osk_buf, &v) || v < 0) {
+            settings_set_message(st, "Invalid timeout");
+            return;
+        }
+        if (v > 3600) v = 3600;
+        st->draft.timeout_seconds = v;
+        st->page = SET_PAGE_MAIN;
+        settings_set_message(st, "Press Save to apply");
+    } else if (st->osk_target == OSK_NAME) {
+        xstrlcpy(st->entry_draft.name, st->osk_buf, sizeof(st->entry_draft.name));
+        st->page = SET_PAGE_EDIT;
+        st->message[0] = '\0';
+    } else {
+        xstrlcpy(st->entry_draft.cmdline, st->osk_buf, sizeof(st->entry_draft.cmdline));
+        st->page = SET_PAGE_EDIT;
+        st->message[0] = '\0';
+    }
+}
+
+static void settings_open_files(App *a) {
+    SettingsState *st = &a->settings;
+    st->file_count = fw_list_efi(&a->fw, st->files, XBL_MAX_EFI_FILES);
+    st->files_sel = 0;
+    st->files_scroll = 0;
+    st->message[0] = '\0';
+    if (st->file_count == 0) settings_set_message(st, "No .efi files found");
+    st->page = SET_PAGE_FILES;
+}
+
+static void settings_pick_file(App *a, int idx) {
+    SettingsState *st = &a->settings;
+    if (idx < 0 || idx >= st->file_count) return;
+    xstrlcpy(st->entry_draft.path, st->files[idx], sizeof(st->entry_draft.path));
+    st->page = SET_PAGE_EDIT;
+    st->message[0] = '\0';
+}
+
+static void settings_commit_edit(App *a) {
+    SettingsState *st = &a->settings;
+    BootEntry *e = &st->entry_draft;
+    if (!e->name[0]) {
+        settings_set_message(st, "Name is required");
+        return;
+    }
+    if (!e->path[0] || !xendswith_ci(e->path, ".efi")) {
+        settings_set_message(st, "Choose a .efi file");
+        return;
+    }
+    xstrlcpy(e->icon_name, icon_name(e->icon), sizeof(e->icon_name));
+    BootConfig *d = &st->draft;
+    if (st->edit_index < 0) {
+        if (d->entry_count >= XBL_MAX_ENTRIES) {
+            settings_set_message(st, "Entry limit reached");
+            return;
+        }
+        st->edit_index = d->entry_count++;
+        xmemcpy(&d->entries[st->edit_index], e, sizeof(BootEntry));
+    } else if (st->edit_index < d->entry_count) {
+        xmemcpy(&d->entries[st->edit_index], e, sizeof(BootEntry));
+    }
+    draft_sync_default(d);
+    st->entries_sel = st->edit_index;
+    if (st->entries_sel >= d->entry_count) st->entries_sel = d->entry_count - 1;
+    if (st->entries_sel < 0) st->entries_sel = 0;
+    settings_fix_scroll(st->entries_sel, d->entry_count + 1, &st->entries_scroll);
+    st->page = SET_PAGE_ENTRIES;
+    settings_set_message(st, "Press Save to apply");
+}
+
+static void settings_delete_entry(App *a) {
+    SettingsState *st = &a->settings;
+    BootConfig *d = &st->draft;
+    int idx = st->edit_index;
+    if (idx >= 0 && idx < d->entry_count) {
+        for (int i = idx; i + 1 < d->entry_count; i++)
+            xmemcpy(&d->entries[i], &d->entries[i + 1], sizeof(BootEntry));
+        d->entry_count--;
+        if (d->default_index > idx) d->default_index--;
+        else if (d->default_index == idx) d->default_index = 0;
+        draft_sync_default(d);
+        settings_set_message(st, "Press Save to apply");
+    } else {
+        st->message[0] = '\0';
+    }
+    if (st->entries_sel >= d->entry_count + 1) st->entries_sel = d->entry_count;
+    if (st->entries_sel < 0) st->entries_sel = 0;
+    settings_fix_scroll(st->entries_sel, d->entry_count + 1, &st->entries_scroll);
+    st->page = SET_PAGE_ENTRIES;
+}
+
+static void settings_save(App *a) {
+    SettingsState *st = &a->settings;
+    BootConfig *d = &st->draft;
+    if (d->entry_count <= 0) {
+        settings_set_message(st, "Add at least one boot entry");
+        return;
+    }
+    for (int i = 0; i < d->entry_count; i++) {
+        BootEntry *e = &d->entries[i];
+        if (!e->name[0]) {
+            settings_set_message(st, "Every entry needs a name");
+            return;
+        }
+        if (!e->path[0] || !xendswith_ci(e->path, ".efi")) {
+            settings_set_message(st, "Every entry needs a .efi path");
+            return;
+        }
+        xstrlcpy(e->icon_name, icon_name(e->icon), sizeof(e->icon_name));
+    }
+    if (d->timeout_seconds < 0) d->timeout_seconds = 0;
+    if (d->timeout_seconds > 3600) d->timeout_seconds = 3600;
+    draft_sync_default(d);
+    char err[128];
+    if (fw_save_config(&a->fw, d, err, sizeof(err))) {
+        settings_set_message(st, err);
+        return;
+    }
+    xmemcpy(&g_cfg, d, sizeof(BootConfig));
+    g_cfg.issue_count = 0;
+    config_resolve_default(&g_cfg);
+    xmemcpy(d, &g_cfg, sizeof(BootConfig));
+    a->ui.cfg = &g_cfg;
+    a->ui.warnings = g_cfg.issue_count;
+    ui_set_theme(g_cfg.theme);
+    update_display_info(a);
+    a->ui.timeout_total = g_cfg.timeout_seconds;
+    a->ui.timeout_remaining = (float)g_cfg.timeout_seconds;
+    a->ui.timeout_running = 0;
+    int maxsel = g_cfg.entry_count + (a->ui.power_menu ? 0 : 2);
+    if (a->ui.selected >= maxsel) {
+        a->ui.selected = a->ui.power_menu ? g_cfg.entry_count - 1 : g_cfg.entry_count + 1;
+    }
+    if (a->ui.selected < 0) a->ui.selected = 0;
+    a->ui.sel_motion = (float)a->ui.selected;
+    if (st->entries_sel > g_cfg.entry_count) st->entries_sel = g_cfg.entry_count;
+    settings_set_message(st, "Saved");
+    a->dirty = 1;
+}
+
+static void close_settings(App *a) {
+    int total = g_cfg.entry_count + 2;
+    if (a->ui.selected >= total) a->ui.selected = g_cfg.entry_count + 1;
+    if (a->ui.selected < 0) a->ui.selected = 0;
+    a->ui.cfg = &g_cfg;
+    a->ui.power_menu = 0;
+    if (a->ui.selected < g_cfg.entry_count) {
+        select_entry(a, a->ui.selected);
+    } else {
+        float max = max_list_scroll(a);
+        if (a->scroll_target > max) a->scroll_target = max;
+        if (a->scroll_target < 0.0f) a->scroll_target = 0.0f;
+    }
+    a->ui.scroll = a->scroll_target;
+    a->ui.sel_motion = (float)a->ui.selected;
+    a->ui.entrance = 0.0f;
+    a->ui.power_motion = a->ui.settings_motion = 0.0f;
+    a->ui.timeout_running = 0;
+    set_screen(a, SCR_MENU);
+}
+
+static void open_settings(App *a) {
+    SettingsState *st = &a->settings;
+    cancel_timeout(a);
+    xmemset(st, 0, sizeof(*st));
+    xmemcpy(&st->draft, &g_cfg, sizeof(BootConfig));
+    st->page = SET_PAGE_MAIN;
+    st->main_sel = 0;
+    st->anim_page = -1;
+    st->edit_index = -1;
+    draft_sync_default(&st->draft);
+    a->ui.entrance = 0.0f;
+    a->ui.power_motion = a->ui.settings_motion = 0.0f;
+    set_screen(a, SCR_SETTINGS);
+}
+
+static void settings_back(App *a) {
+    SettingsState *st = &a->settings;
+    switch (st->page) {
+    case SET_PAGE_MAIN:
+        close_settings(a);
+        break;
+    case SET_PAGE_ENTRIES:
+        st->page = SET_PAGE_MAIN;
+        st->message[0] = '\0';
+        break;
+    case SET_PAGE_EDIT:
+        st->page = SET_PAGE_ENTRIES;
+        st->message[0] = '\0';
+        break;
+    case SET_PAGE_OSK:
+        st->page = st->osk_target == OSK_TIMEOUT ? SET_PAGE_MAIN : SET_PAGE_EDIT;
+        st->message[0] = '\0';
+        break;
+    case SET_PAGE_FILES:
+        st->page = SET_PAGE_EDIT;
+        st->message[0] = '\0';
+        break;
+    default:
+        st->page = SET_PAGE_MAIN;
+        break;
+    }
+}
+
+static void settings_main_activate(App *a) {
+    SettingsState *st = &a->settings;
+    BootConfig *d = &st->draft;
+    switch (st->main_sel) {
+    case SET_MAIN_TIMEOUT:
+        settings_open_osk(a, OSK_TIMEOUT);
+        break;
+    case SET_MAIN_DEFAULT:
+        settings_cycle_default(st, 1);
+        break;
+    case SET_MAIN_THEME:
+        settings_cycle_theme(st);
+        break;
+    case SET_MAIN_ENTRIES:
+        st->page = SET_PAGE_ENTRIES;
+        st->message[0] = '\0';
+        if (st->entries_sel >= d->entry_count + 1) st->entries_sel = d->entry_count;
+        if (st->entries_sel < 0) st->entries_sel = 0;
+        settings_fix_scroll(st->entries_sel, d->entry_count + 1, &st->entries_scroll);
+        break;
+    case SET_MAIN_SAVE:
+        settings_save(a);
+        break;
+    case SET_MAIN_BACK:
+        settings_back(a);
+        break;
+    }
+}
+
+static void settings_edit_activate(App *a, int row) {
+    SettingsState *st = &a->settings;
+    switch (row) {
+    case SET_EDIT_NAME:
+        settings_open_osk(a, OSK_NAME);
+        break;
+    case SET_EDIT_FILE:
+        settings_open_files(a);
+        break;
+    case SET_EDIT_ICON:
+        settings_cycle_icon(&st->entry_draft, 1);
+        break;
+    case SET_EDIT_CMDLINE:
+        settings_open_osk(a, OSK_CMDLINE);
+        break;
+    case SET_EDIT_DONE:
+        settings_commit_edit(a);
+        break;
+    case SET_EDIT_DELETE:
+        settings_delete_entry(a);
+        break;
+    case SET_EDIT_BACK:
+        settings_back(a);
+        break;
+    }
+}
+
+static void osk_focus(App *a, int kind);
+
+static void settings_activate(App *a, int kind, int index) {
+    SettingsState *st = &a->settings;
+    if (kind == SET_HIT_BACK) {
+        settings_back(a);
+        a->dirty = 1;
+        return;
+    }
+    switch (st->page) {
+    case SET_PAGE_MAIN:
+        if (kind == SET_HIT_MAIN_ROW && index >= 0 && index < SET_MAIN_COUNT) {
+            st->main_sel = index;
+            settings_main_activate(a);
+        }
+        break;
+    case SET_PAGE_ENTRIES:
+        if (kind == SET_HIT_ENTRY_ROW) {
+            st->entries_sel = index;
+            if (index < st->draft.entry_count) settings_open_edit(a, index);
+            else settings_open_edit(a, -1);
+        }
+        break;
+    case SET_PAGE_EDIT:
+        if (kind == SET_HIT_EDIT_ROW && index >= 0 && index < SET_EDIT_COUNT) {
+            st->edit_sel = index;
+            settings_edit_activate(a, index);
+        }
+        break;
+    case SET_PAGE_OSK:
+        for (int i = ui_settings_key_count(&a->ui, st) - 1; i >= 0; i--) {
+            int k, ch;
+            ui_settings_key(&a->ui, st, i, &k, &ch);
+            if (k == kind && ch == index) st->osk_sel = i;
+        }
+        if (kind == SET_HIT_KEY_CHAR) {
+            osk_putc(st, (char)index);
+        } else if (kind == SET_HIT_KEY_SHIFT) {
+            st->osk_shift = !st->osk_shift;
+            osk_focus(a, SET_HIT_KEY_SHIFT);
+        } else if (kind == SET_HIT_KEY_LAYER) {
+            st->osk_symbols = !st->osk_symbols;
+            osk_focus(a, SET_HIT_KEY_LAYER);
+        } else if (kind == SET_HIT_KEY_SPACE) {
+            osk_putc(st, ' ');
+        } else if (kind == SET_HIT_KEY_DEL) {
+            osk_backspace(st);
+        } else if (kind == SET_HIT_KEY_DONE) {
+            settings_osk_done(a);
+        } else if (kind == SET_HIT_KEY_CANCEL) {
+            settings_back(a);
+        }
+        break;
+    case SET_PAGE_FILES:
+        if (kind == SET_HIT_FILE_ROW) {
+            st->files_sel = index;
+            settings_pick_file(a, index);
+        }
+        break;
+    }
+    a->dirty = 1;
+}
+
+/* Move the Settings highlight to whatever is under the finger. */
+static void settings_focus(App *a, int kind, int index) {
+    SettingsState *st = &a->settings;
+    if (kind == SET_HIT_NONE) return;
+    if (st->page == SET_PAGE_OSK) {
+        for (int i = ui_settings_key_count(&a->ui, st) - 1; i >= 0; i--) {
+            int k, ch;
+            ui_settings_key(&a->ui, st, i, &k, &ch);
+            if (k == kind && ch == index) st->osk_sel = i;
+        }
+        return;
+    }
+    int *sel, *scroll, rows;
+    int total = ui_settings_list(st, &sel, &scroll, &rows);
+    *sel = kind == SET_HIT_BACK ? total - 1 : index;
+}
+
+/* Keep the focus on a mode key when the layout behind it changes. */
+static void osk_focus(App *a, int kind) {
+    int n = ui_settings_key_count(&a->ui, &a->settings);
+    for (int i = 0; i < n; i++) {
+        int k, ch;
+        ui_settings_key(&a->ui, &a->settings, i, &k, &ch);
+        if (k == kind) {
+            a->settings.osk_sel = i;
+            return;
+        }
+    }
+}
+
+/* Volume keys walk the keys, power (Enter) presses the focused one. A hardware
+ * keyboard types directly, which moves the focus to Done so Enter finishes. */
+static void on_osk_key(App *a, uint16_t scan, uint16_t ch, int enter) {
+    SettingsState *st = &a->settings;
+    int n = ui_settings_key_count(&a->ui, st);
+    if (scan == SCAN_ESC) {
+        settings_back(a);
+    } else if (scan == SCAN_UP || scan == SCAN_LEFT) {
+        st->osk_sel = (st->osk_sel + n - 1) % n;
+    } else if (scan == SCAN_DOWN || scan == SCAN_RIGHT) {
+        st->osk_sel = (st->osk_sel + 1) % n;
+    } else if (enter) {
+        int kind, c;
+        ui_settings_key(&a->ui, st, st->osk_sel, &kind, &c);
+        settings_activate(a, kind, c);
+    } else if (ch == 8 || ch == 0x7f || scan == 0x08) {
+        osk_backspace(st);
+        osk_focus(a, SET_HIT_KEY_DONE);
+    } else if (ch >= 32 && ch <= 126) {
+        osk_putc(st, (char)ch);
+        osk_focus(a, SET_HIT_KEY_DONE);
+    }
+}
+
+static void on_list_key(App *a, uint16_t scan, int enter) {
+    SettingsState *st = &a->settings;
+    int *sel, *scroll, rows;
+    int total = ui_settings_list(st, &sel, &scroll, &rows);
+    int page = settings_visible_rows(a);
+    if (scan == SCAN_UP) *sel = (*sel + total - 1) % total;
+    else if (scan == SCAN_DOWN) *sel = (*sel + 1) % total;
+    else if (scan == SCAN_HOME) *sel = 0;
+    else if (scan == SCAN_END) *sel = total - 1;
+    else if (scan == SCAN_PAGE_UP) *sel = *sel > page ? *sel - page : 0;
+    else if (scan == SCAN_PAGE_DOWN) *sel = *sel + page < total ? *sel + page : total - 1;
+    else if (scan == SCAN_LEFT || scan == SCAN_RIGHT) {
+        int dir = scan == SCAN_LEFT ? -1 : 1;
+        if (st->page == SET_PAGE_MAIN && *sel == SET_MAIN_DEFAULT) settings_cycle_default(st, dir);
+        else if (st->page == SET_PAGE_MAIN && *sel == SET_MAIN_THEME) settings_cycle_theme(st);
+        else if (st->page == SET_PAGE_EDIT && *sel == SET_EDIT_ICON)
+            settings_cycle_icon(&st->entry_draft, dir);
+    } else if (enter) {
+        if (st->page == SET_PAGE_MAIN) settings_main_activate(a);
+        else if (st->page == SET_PAGE_EDIT) settings_edit_activate(a, *sel);
+        else if (*sel >= rows) settings_back(a);
+        else if (st->page == SET_PAGE_ENTRIES)
+            settings_open_edit(a, *sel < st->draft.entry_count ? *sel : -1);
+        else settings_pick_file(a, *sel);
+        return;
+    }
+    settings_fix_scroll(*sel, rows, scroll);
 }
 
 /* Enter is held back for DOUBLE_US: a second press opens Information. */
@@ -381,10 +944,15 @@ static void on_key(App *a, uint16_t scan, uint16_t ch) {
         if (scan == SCAN_UP) select_entry(a, a->ui.selected - 1);
         else if (scan == SCAN_DOWN) select_entry(a, a->ui.selected + 1);
         else if (scan == SCAN_HOME || scan == SCAN_PAGE_UP) select_entry(a, 0);
-        else if (scan == SCAN_END || scan == SCAN_PAGE_DOWN) select_entry(a, a->ui.cfg->entry_count - (a->ui.power_menu ? 1 : 0));
+        else if (scan == SCAN_END || scan == SCAN_PAGE_DOWN) {
+            if (a->ui.power_menu) select_entry(a, a->ui.cfg->entry_count - 1);
+            else select_entry(a, a->ui.cfg->entry_count + 1);
+        }
         else if (scan == SCAN_ESC && a->ui.power_menu) leave_power(a);
         else if (scan == SCAN_F1 || ch == 'i' || ch == 'I') {
             open_info(a);
+        } else if (scan == SCAN_F2 || ch == 's' || ch == 'S') {
+            if (!a->ui.power_menu) open_settings(a);
         }
         break;
     case SCR_INFO:
@@ -393,8 +961,15 @@ static void on_key(App *a, uint16_t scan, uint16_t ch) {
         else if (scan == SCAN_PAGE_UP) scroll_info(a, -(float)a->L.info_sheet.h);
         else if (scan == SCAN_PAGE_DOWN) scroll_info(a, (float)a->L.info_sheet.h);
         /* Enter also closes: phones often have no Esc key. */
-        else if (scan == SCAN_ESC || scan == SCAN_F1 || ch == 'i' || ch == 'I' || enter)
+        else if (scan == SCAN_ESC || scan == SCAN_F1 || ch == 'i' || ch == 'I' || enter) {
+            a->ui.entrance = 0.0f;
             set_screen(a, SCR_MENU);
+        }
+        break;
+    case SCR_SETTINGS:
+        if (a->settings.page == SET_PAGE_OSK) on_osk_key(a, scan, ch, enter);
+        else if (scan == SCAN_ESC) settings_back(a);
+        else on_list_key(a, scan, enter);
         break;
     case SCR_MESSAGE:
         if (a->config_ok) {
@@ -434,15 +1009,25 @@ static void on_pointer(App *a, const FwEvent *e) {
             a->down_hit = ui_menu_hit(&a->ui, e->x, e->y);
             if (a->down_hit == UI_HIT_INFO) a->ui.info_press = 1.0f;
             else if (a->down_hit != UI_HIT_NONE) {
-                /* Focus follows the finger at once, even if released elsewhere. */
+                /* Focus follows the finger; the selection chrome animates there. */
                 a->enter_at = 0;
-                select_entry(a, a->down_hit == UI_HIT_POWER ? a->ui.cfg->entry_count
-                                                            : a->down_hit);
-                a->ui.sel_motion = (float)a->ui.selected; /* no slide */
+                int idx = a->down_hit;
+                if (idx == UI_HIT_POWER) idx = a->ui.cfg->entry_count;
+                else if (idx == UI_HIT_SETTINGS) idx = a->ui.cfg->entry_count + 1;
+                select_entry(a, idx);
             }
         } else if (a->screen == SCR_INFO && ui_info_hit_back(&a->ui, e->x, e->y)) {
             a->down_hit = UI_HIT_INFO;
             a->ui.back_press = 1.0f;
+        } else if (a->screen == SCR_SETTINGS) {
+            ui_settings_hit(&a->ui, &a->settings, e->x, e->y, &a->set_down_kind,
+                            &a->set_down_index);
+            settings_focus(a, a->set_down_kind, a->set_down_index);
+            if (a->settings.page != SET_PAGE_OSK) {
+                int *sel, *scroll, rows;
+                ui_settings_list(&a->settings, &sel, &scroll, &rows);
+                a->set_drag_scroll = (float)*scroll;
+            }
         }
         a->dirty = 1;
     } else if (e->kind == FW_EV_MOVE && a->ui.pointer_down) {
@@ -458,6 +1043,17 @@ static void on_pointer(App *a, const FwEvent *e) {
                 a->scroll_target = v < 0.0f ? 0.0f : (v > max ? max : v);
                 a->ui.scroll = a->scroll_target;
                 a->dirty = 1;
+            } else if (a->screen == SCR_SETTINGS) {
+                Layout L;
+                ui_settings_layout(a->ui.W, a->ui.H, &L);
+                if (a->settings.page != SET_PAGE_OSK && L.row_stride > 0.0f) {
+                    int *sel, *scroll, rows;
+                    ui_settings_list(&a->settings, &sel, &scroll, &rows);
+                    int max = rows > L.visible_rows ? rows - L.visible_rows : 0;
+                    int sc = (int)(a->set_drag_scroll + (a->down_y - e->y) / L.row_stride + 0.5f);
+                    *scroll = sc < 0 ? 0 : (sc > max ? max : sc);
+                    a->dirty = 1;
+                }
             }
         }
         a->last_y = e->y;
@@ -467,17 +1063,45 @@ static void on_pointer(App *a, const FwEvent *e) {
         a->ui.info_press = a->ui.back_press = 0.0f;
         a->down_hit = UI_HIT_NONE;
         a->dirty = 1;
-        if (a->dragging) return;
+        if (a->screen == SCR_SETTINGS) {
+            /* even after a slide, unless that slide scrolled the list */
+            int k = SET_HIT_NONE, idx = 0, scrolled = 0;
+            if (a->dragging && a->settings.page != SET_PAGE_OSK) {
+                int *sel, *scroll, rows;
+                ui_settings_list(&a->settings, &sel, &scroll, &rows);
+                scrolled = *scroll != (int)a->set_drag_scroll;
+            }
+            if (!scrolled && ui_settings_hit(&a->ui, &a->settings, e->x, e->y, &k, &idx))
+                settings_focus(a, k, idx);
+        }
+        if (a->dragging) {
+            a->set_down_kind = SET_HIT_NONE;
+            return;
+        }
+        if (a->screen == SCR_SETTINGS) {
+            int k = SET_HIT_NONE, idx = 0;
+            if (a->set_down_kind != SET_HIT_NONE)
+                ui_settings_hit(&a->ui, &a->settings, e->x, e->y, &k, &idx);
+            if (a->set_down_kind != SET_HIT_NONE && a->set_down_kind == k &&
+                a->set_down_index == idx) {
+                settings_activate(a, k, idx);
+            }
+            a->set_down_kind = SET_HIT_NONE;
+            return;
+        }
         if (a->screen == SCR_MENU && hit != UI_HIT_NONE &&
                    ui_menu_hit(&a->ui, e->x, e->y) == hit) {
             if (hit == UI_HIT_INFO) {
                 open_info(a);
+            } else if (hit == UI_HIT_SETTINGS) {
+                open_settings(a);
             } else { /* tapping an entry boots it */
                 select_entry(a, hit == UI_HIT_POWER ? a->ui.cfg->entry_count : hit);
                 start_boot(a);
             }
         } else if (a->screen == SCR_INFO && hit == UI_HIT_INFO &&
                    ui_info_hit_back(&a->ui, e->x, e->y)) {
+            a->ui.entrance = 0.0f;
             set_screen(a, SCR_MENU);
         } else if (a->screen == SCR_MESSAGE) {
             if (a->config_ok) enter_menu(a);
@@ -528,6 +1152,13 @@ static void update(App *a, float dt) {
         }
         a->dirty |= approach(&a->ui.sel_motion, (float)a->ui.selected, dt);
         a->dirty |= approach(&a->ui.scroll, a->scroll_target, dt);
+        {
+            int count = a->ui.cfg->entry_count;
+            float pt = (!a->ui.power_menu && a->ui.selected == count) ? 1.0f : 0.0f;
+            float stt = (!a->ui.power_menu && a->ui.selected == count + 1) ? 1.0f : 0.0f;
+            a->dirty |= approach(&a->ui.power_motion, pt, dt);
+            a->dirty |= approach(&a->ui.settings_motion, stt, dt);
+        }
         if (a->enter_at && fw_time_us() - a->enter_at >= DOUBLE_US) {
             a->enter_at = 0;
             start_boot(a);
@@ -546,6 +1177,35 @@ static void update(App *a, float dt) {
     case SCR_BOOT:
         a->dirty = 1;
         break;
+    case SCR_INFO:
+        if (a->ui.entrance < 1.0f) {
+            a->ui.entrance = ui_clamp01(t / UI_ENTRANCE_DURATION);
+            a->dirty = 1;
+        }
+        break;
+    case SCR_SETTINGS: {
+        SettingsState *st = &a->settings;
+        int *sel = NULL, *scroll, rows = 0, total = 0;
+        if (st->page != SET_PAGE_OSK) total = ui_settings_list(st, &sel, &scroll, &rows);
+        if (st->anim_page != st->page) {
+            st->anim_page = st->page;
+            st->anim_start = fw_time_us();
+            st->sel_motion = sel ? (float)*sel : 0.0f;
+            st->btn_motion[0] = st->btn_motion[1] = 0.0f;
+            a->ui.entrance = 0.0f;
+            a->dirty = 1;
+        }
+        if (a->ui.entrance < 1.0f) {
+            a->ui.entrance = ui_clamp01(seconds_since(st->anim_start) / UI_ENTRANCE_DURATION);
+            a->dirty = 1;
+        }
+        if (sel) {
+            a->dirty |= approach(&st->sel_motion, (float)*sel, dt);
+            for (int i = 0; i < total - rows && i < 2; i++)
+                a->dirty |= approach(&st->btn_motion[i], *sel == rows + i ? 1.0f : 0.0f, dt);
+        }
+        break;
+    }
     case SCR_MESSAGE:
         if (t < 0.6f) a->dirty = 1;
         break;
@@ -573,6 +1233,9 @@ static void draw(App *a) {
         break;
     case SCR_BOOT:
         ui_render_booting(&g, &a->ui, &g_cfg.entries[a->ui.selected], t);
+        break;
+    case SCR_SETTINGS:
+        ui_settings_render(&g, &a->ui, &a->settings);
         break;
     case SCR_MESSAGE: {
         const char *lines[2] = {a->msg_err, a->msg_detail[0] ? a->msg_detail : NULL};

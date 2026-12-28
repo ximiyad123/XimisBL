@@ -26,6 +26,8 @@ typedef struct {
     uint32_t pix_stride;
     uint8_t *gop_base;
     uint32_t *blt_buf;
+    uint32_t *shadow;           /* last presented frame, to send changed rows only */
+    int shadow_valid;
 
     /* Configuration volume */
     EFI_HANDLE cfg_fs_handle;
@@ -59,6 +61,10 @@ void fw_console_print(const char *text);
 void fw_present(Fw *fw, const uint32_t *pixels, int w, int h);
 void fw_refresh_display(Fw *fw);
 int fw_load_config(Fw *fw, BootConfig *cfg, char *err, size_t errcap);
+/* Write config.ini and entries.ini back to the configuration volume. */
+int fw_save_config(Fw *fw, const BootConfig *cfg, char *err, size_t errcap);
+/* Enumerate .efi files on the configuration volume. Returns the count. */
+int fw_list_efi(Fw *fw, char paths[][XBL_PATH_CAP], int max_paths);
 int fw_read_key(Fw *fw, EFI_INPUT_KEY *key);
 void fw_get_time(Fw *fw, EFI_TIME *t);
 int fw_poll_pointer(Fw *fw, FwEvent *events, int max_events, float rel_scale);

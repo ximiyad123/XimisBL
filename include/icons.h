@@ -15,6 +15,8 @@ typedef enum {
     ICON_TWRP,
     ICON_POWER,
     ICON_REBOOT,
+    ICON_SETTINGS,
+    ICON_SAVE,
     ICON_COUNT
 } IconId;
 

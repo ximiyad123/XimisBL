@@ -28,11 +28,14 @@ Its 8x16 VGA font comes from the Linux kernel (GPL-2.0).
 | Up / Down (volume keys) | Move selection or scroll |
 | Enter (power on many phones) | Boot, or close the Information page |
 | I / F1 | Information page |
+| S / F2 | Settings page (timeout, default entry, theme, entries) |
 | Power pressed twice | Information page |
 | Esc | Close page, cancel auto-boot |
+| On-screen keyboard | Volume keys pick a key, power presses it |
 | Touch / mouse | Tap an entry to boot it, scroll, Back |
 
-Any key or tap cancels the auto-boot timer.
+Any key or tap cancels the auto-boot timer. Settings edits are only written and
+applied when you press Save.
 
 ## Autoboot
 

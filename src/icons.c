@@ -35,6 +35,9 @@ int icon_from_name(const char *name, IconId *out) {
     if (!xstrcasecmp(name, "reboot") || !xstrcasecmp(name, "restart")) {
         *out = ICON_REBOOT; return 1;
     }
+    if (!xstrcasecmp(name, "settings") || !xstrcasecmp(name, "config")) {
+        *out = ICON_SETTINGS; return 1;
+    }
     return 0;
 }
 
@@ -50,6 +53,8 @@ const char *icon_name(IconId id) {
     case ICON_TWRP: return "twrp";
     case ICON_POWER: return "power";
     case ICON_REBOOT: return "reboot";
+    case ICON_SETTINGS: return "settings";
+    case ICON_SAVE: return "save";
     default: return "question";
     }
 }
