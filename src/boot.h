@@ -65,6 +65,8 @@ int fw_poll_pointer(Fw *fw, FwEvent *events, int max_events, float rel_scale);
 int fw_boot_entry(Fw *fw, const BootEntry *e, char *err, size_t errcap, char *detail,
                   size_t detailcap);
 void fw_reset_pointer(Fw *fw);
+/* Run every .efi in \XimisBL\autoboot in name order, then bind drivers. */
+void fw_autoboot(Fw *fw, BootConfig *cfg);
 
 uint64_t fw_time_us(void);
 

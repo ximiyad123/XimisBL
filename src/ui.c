@@ -53,6 +53,10 @@ float ui_smoothstep(float t) {
 
 /* ---- layout ------------------------------------------------------------ */
 
+static int g_theme = XBL_THEME_MONOCHROME;
+
+void ui_set_theme(int theme) { g_theme = theme; }
+
 void ui_layout(int W, int H, Layout *L) {
     xmemset(L, 0, sizeof(*L));
     L->W = W;
@@ -161,6 +165,19 @@ void ui_layout(int W, int H, Layout *L) {
         if (L->list_h < 90.0f * u) L->list_h = 90.0f * u;
     }
 
+    if (g_theme == XBL_THEME_XIMI_CRASHDUMP) {
+        crashdump_layout(W, H, L);
+    } else {
+        float u = L->u, bh = (L->portrait ? 90.0f : 66.0f) * u;
+        float bw = 460.0f * u, by = L->progress_y - 70.0f * u - bh;
+        L->power_btn.x = ((float)W - bw) * 0.5f;
+        L->power_btn.y = by;
+        L->power_btn.w = bw;
+        L->power_btn.h = bh;
+        L->list_h = by - 20.0f * u - L->list_y;
+        if (L->list_h < 90.0f * u) L->list_h = 90.0f * u;
+    }
+
     L->visible_rows = (int)((L->list_h + L->row_gap * 0.5f) / L->row_stride);
     if (L->visible_rows < 1) L->visible_rows = 1;
     if (L->visible_rows > 24) L->visible_rows = 24;
@@ -224,29 +241,6 @@ void ui_render_background(Gfx *g, int W, int H) {
     gfx_ring(g, rcx, rcy, 520.0f * u, 1.0f * u, 0xFFFFFFu, 11);
 }
 
-/* Rounded-square badge with a cut-out X.  bg is the colour used to punch the X. */
-static void draw_badge(Gfx *g, float x, float y, float size, float alpha, uint32_t bg) {
-    if (size <= 1.0f) return;
-    float radius = size * 0.28f;
-    gfx_fill_round(g, x, y, size, size, radius, 0xFAFAFAu, (uint32_t)(alpha + 0.5f));
-    float th = size * 0.125f;
-    float a = size * 0.285f, b = size * 0.715f;
-    uint32_t c = bg;
-    gfx_capsule(g, x + a, y + a, x + b, y + b, th, c, (uint32_t)(alpha + 0.5f));
-    gfx_capsule(g, x + b, y + a, x + a, y + b, th, c, (uint32_t)(alpha + 0.5f));
-}
-
-static void draw_brand(Gfx *g, float x, float y, float size, float u, uint32_t alpha) {
-    draw_badge(g, x, y, size, (float)alpha, 0x080808u);
-    float ts = (size * 0.60f) / (float)font_ui.line_height;
-    if (ts < 0.3f) ts = 0.3f;
-    float tx = x + size + 14.0f * (size / 40.0f);
-    float ty = y + (size - (float)font_ui.line_height * ts) * 0.5f;
-    float w1 = text_draw(g, &font_ui, tx, ty, "XIMI'S", ts, C_INK, alpha, 0.04f);
-    text_draw(g, &font_ui, tx + w1 + 8.0f * (size / 40.0f), ty, "BOOTLOADER", ts, 0xB8B8B8u,
-              alpha, 0.04f);
-}
-
 static void draw_pointer(Gfx *g, const UiState *s, const Layout *L) {
     if (!s->pointer_visible) return;
     float r = (L->portrait ? 11.0f : 9.0f) * L->u;
@@ -273,7 +267,7 @@ static float mask_sample(const uint8_t *mask, float sx, float sy) {
     return (a00 * (1 - fx) + a10 * fx) * (1 - fy) + (a01 * (1 - fx) + a11 * fx) * fy;
 }
 
-static void draw_icon(Gfx *g, IconId icon, float cx, float cy, float box, uint32_t rgb,
+void draw_icon(Gfx *g, IconId icon, float cx, float cy, float box, uint32_t rgb,
                       uint32_t alpha) {
     const uint8_t *mask = icon_mask(icon);
     if (mask) {
@@ -332,6 +326,25 @@ static void draw_icon(Gfx *g, IconId icon, float cx, float cy, float box, uint32
     }
 }
 
+static void draw_info_button(Gfx *g, const Layout *L, const UiState *s) {
+    uint32_t rgb = s->info_press > 0.45f ? 0x8C8C8CU : C_INK;
+    draw_icon(g, ICON_INFO, L->info_cx, L->info_cy, L->info_r * 2.4f, rgb, 255);
+}
+
+static void draw_power_button(Gfx *g, const Layout *L, const UiState *s) {
+    if (s->power_menu) return;
+    float u = L->u, x = L->power_btn.x, y = L->power_btn.y, w = L->power_btn.w, h = L->power_btn.h;
+    int sel = s->selected == s->cfg->entry_count;
+    gfx_fill_round(g, x, y, w, h, h * 0.5f, sel ? C_CARD_SEL : C_CARD, 255);
+    gfx_stroke_round(g, x, y, w, h, h * 0.5f, (sel ? 2.4f : 1.2f) * u, sel ? C_INK : C_BORDER, 255);
+    float scale = 0.8f * (h / (90.0f * u)) * u, box = h * 0.46f;
+    float tw = text_width(&font_ui, "Power Options", scale, 0.0f);
+    float tx = x + (w - tw - box - 18.0f * u) * 0.5f;
+    draw_icon(g, ICON_POWER, tx + box * 0.5f, y + h * 0.5f, box, C_INK, 255);
+    text_draw(g, &font_ui, tx + box + 18.0f * u, y + (h - (float)font_ui.line_height * scale) * 0.5f,
+              "Power Options", scale, C_INK, 255, 0.0f);
+}
+
 /* ---- boot menu --------------------------------------------------------- */
 
 static void draw_rows(Gfx *g, const Layout *L, const UiState *s) {
@@ -360,6 +373,7 @@ static void draw_rows(Gfx *g, const Layout *L, const UiState *s) {
 
     /* floating selection chrome; slides between rows when the selection changes */
     float sy = L->list_y + (s->sel_motion - s->scroll) * stride;
+    if (s->selected >= count) sy = -4.0f * stride; /* Power Options has focus */
     gfx_fill_round(g, x, sy, w, rh, L->row_radius, C_CARD_SEL, 255);
     gfx_stroke_round(g, x, sy, w, rh, L->row_radius, 2.4f * fmax_(0.8f, u), C_INK, 255);
 
@@ -442,23 +456,36 @@ static void draw_footer(Gfx *g, const Layout *L, const UiState *s) {
 void ui_render_menu(Gfx *g, const UiState *s) {
     Layout L;
     ui_layout(s->W, s->H, &L);
+    if (g_theme == XBL_THEME_XIMI_CRASHDUMP) {
+        crashdump_render(g, s, &L, NULL);
+        draw_pointer(g, s, &L);
+        return;
+    }
     ui_render_background(g, s->W, s->H);
 
     {
-        static const char title[] = "Please Select Boot Entry";
+        const char *title = s->power_menu ? "Power Options" : "Please Select Boot Entry";
         float scale = (L.portrait ? 0.85f : 0.75f) * L.u;
         float w = text_width(&font_title, title, scale, 0.0f);
         if (w > L.list_w) scale *= L.list_w / w;
         text_draw_centered(g, &font_title, L.title_x, L.title_y, title, scale, C_INK, 255, 0.0f);
     }
     draw_rows(g, &L, s);
+    draw_power_button(g, &L, s);
     draw_footer(g, &L, s);
+    draw_info_button(g, &L, s);
     draw_pointer(g, s, &L);
 }
 
 int ui_menu_hit(const UiState *s, float x, float y) {
     Layout L;
     ui_layout(s->W, s->H, &L);
+    if (x >= L.info_btn.x && x <= L.info_btn.x + L.info_btn.w && y >= L.info_btn.y &&
+        y <= L.info_btn.y + L.info_btn.h)
+        return UI_HIT_INFO;
+    if (!s->power_menu && x >= L.power_btn.x && x <= L.power_btn.x + L.power_btn.w &&
+        y >= L.power_btn.y && y <= L.power_btn.y + L.power_btn.h)
+        return UI_HIT_POWER;
     if (x >= L.list_x && x <= L.list_x + L.list_w && y >= L.list_y &&
         y <= L.list_y + L.list_h) {
         int idx = (int)((y - L.list_y) / L.row_stride + s->scroll);
@@ -523,10 +550,6 @@ static float ic_text_wrap(InfoCanvas *c, const BitmapFont *f, float x, float y, 
 static void ic_icon(InfoCanvas *c, IconId icon, float cx, float cy, float box, uint32_t rgb, uint32_t a) {
     if (c->draw) draw_icon(c->g, icon, c->ox + cx, info_y_screen(c, cy), box, rgb, a);
 }
-static void ic_badge(InfoCanvas *c, float x, float y, float size) {
-    if (c->draw) draw_badge(c->g, c->ox + x, info_y_screen(c, y), size, 255.0f, 0x080808u);
-}
-
 static float card_begin(InfoCanvas *c, float y, float *card_h_out) {
     (void)card_h_out;
     return y + 30.0f * c->u;
@@ -645,43 +668,6 @@ static float info_build(InfoCanvas *c) {
         y = yy + 20.0f * u;
     }
 
-    /* ---------- about ---------- */
-    {
-        float top = y;
-        float yy = y + pad;
-        card_header(c, inner_x, yy, "ABOUT", 0);
-        yy += 38.0f * u;
-        /* brand row */
-        ic_badge(c, inner_x, yy, 46.0f * u);
-        float lh = (float)font_ui.line_height * 0.86f * u;
-        ic_text(c, &font_ui, inner_x + 60.0f * u, yy + (46.0f * u - lh) * 0.5f, "Ximi's Bootloader",
-                0.86f * u, C_INK, 255, 0.0f);
-        char ver[32];
-        xsnprintf(ver, sizeof(ver), "v%s", UI_VERSION);
-        float vw = text_width(&font_mono, ver, 0.74f * u, 1.0f) + 28.0f * u;
-        ic_stroke_round(c, inner_x + inner_w - vw, yy + 7.0f * u, vw, 32.0f * u, 16.0f * u, 1.2f * u,
-                        0x3A3A3Au, 255);
-        ic_text_right(c, &font_mono, inner_x + inner_w - 14.0f * u, yy + 12.0f * u, ver, 0.74f * u,
-                      0xCFCFCFu, 255, 1.0f);
-        yy += 46.0f * u + 20.0f * u;
-        yy += ic_text_wrap(c, &font_body, inner_x, yy, inner_w,
-                           "A monochrome UEFI boot menu for AArch64 devices. It boots UEFI applications "
-                           "with optional load options and greets you with a Quake-style sliding intro.",
-                           0.90f * u, 0xB4B4B4u, 255, 0.0f, 42.0f * u, 0);
-        yy += 18.0f * u;
-        yy = info_separator(c, inner_x, yy, inner_w);
-        yy = info_kv(c, inner_x, yy, inner_w, "VERSION", "1.0.0", 1, 0, C_SOFT);
-        yy += 12.0f * u;
-        yy = info_kv(c, inner_x, yy, inner_w, "TARGET", "AArch64 (ARM64)  /  UEFI", 0, 0, 0xB8B8B8u);
-        yy += 22.0f * u;
-        yy = info_kv(c, inner_x, yy, inner_w, "CONFIG", "\\XimisBL\\config.ini", 1, 0, C_SOFT);
-        yy += 12.0f * u;
-        yy = info_kv(c, inner_x, yy, inner_w, "ENTRIES", "\\XimisBL\\entries.ini", 1, 0, C_SOFT);
-        yy += pad - 6.0f * u;
-        card_end(c, top, yy);
-        y = yy + 20.0f * u;
-    }
-
     /* ---------- firmware & display ---------- */
     {
         float top = y;
@@ -723,7 +709,7 @@ static float info_build(InfoCanvas *c) {
         static const char *descs[5] = {
             "Move the selection, or scroll this page",
             "Boot the selected entry",
-            "Open this Information page",
+            "Open this Information page (or press power twice)",
             "Close this page, or cancel the auto-boot timer",
             "Tap an entry to boot it, or tap Back",
         };
@@ -785,6 +771,13 @@ float ui_info_total_height(const UiState *s) {
 }
 
 float ui_info_max_scroll(const UiState *s) {
+    if (g_theme == XBL_THEME_XIMI_CRASHDUMP) {
+        Layout cl;
+        Gfx none; /* empty surface: measure without drawing */
+        ui_layout(s->W, s->H, &cl);
+        gfx_init(&none, 0, 0, NULL);
+        return crashdump_render_info(&none, s, &cl);
+    }
     Layout L;
     ui_layout(s->W, s->H, &L);
     float total = ui_info_total_height(s);
@@ -815,21 +808,19 @@ static void draw_back_pill(Gfx *g, const Layout *L, float press) {
 }
 
 void ui_render_info(Gfx *g, const UiState *s) {
+    if (g_theme == XBL_THEME_XIMI_CRASHDUMP) {
+        Layout cl;
+        ui_layout(s->W, s->H, &cl);
+        crashdump_render_info(g, s, &cl);
+        draw_pointer(g, s, &cl);
+        return;
+    }
     Layout L;
     ui_layout(s->W, s->H, &L);
     ui_render_background(g, s->W, s->H);
 
     /* top bar */
     draw_back_pill(g, &L, ui_clamp01(s->back_press));
-    if (L.portrait) {
-        draw_brand(g, (float)L.W - L.margin - 212.0f * L.u, L.brand_y + 4.0f * L.u, 34.0f * L.u, L.u, 200);
-    } else {
-        float bs = 34.0f * L.u;
-        float bw = (bs * 0.60f / (float)font_ui.line_height);
-        (void)bw;
-        draw_brand(g, (float)L.info_x + L.info_w - 212.0f * L.u, L.back_btn.y + 7.0f * L.u, bs, L.u, 200);
-    }
-
     float max_scroll = ui_info_max_scroll(s);
     float scroll = clamp_(s->info_scroll, 0.0f, max_scroll);
 
@@ -894,11 +885,14 @@ int ui_info_hit_back(const UiState *s, float x, float y) {
 
 void ui_render_message(Gfx *g, const UiState *s, const char *title, const char *subtitle,
                        const char *lines[], int line_count, const char *hint, float t) {
+    if (g_theme == XBL_THEME_XIMI_CRASHDUMP) {
+        crashdump_render_message(g, s, title, subtitle, lines, line_count, hint);
+        return;
+    }
     Layout L;
     ui_layout(s->W, s->H, &L);
     ui_render_background(g, s->W, s->H);
     float u = L.u;
-    draw_brand(g, L.margin, L.brand_y, L.brand_size, u, 255);
 
     float x = L.margin;
     float w = L.portrait ? L.list_w : fmin_((float)L.W - 2.0f * L.margin, 820.0f * L.u);
@@ -960,6 +954,10 @@ void ui_render_message(Gfx *g, const UiState *s, const char *title, const char *
 void ui_render_booting(Gfx *g, const UiState *s, const BootEntry *entry, float t) {
     Layout L;
     ui_layout(s->W, s->H, &L);
+    if (g_theme == XBL_THEME_XIMI_CRASHDUMP) {
+        crashdump_render(g, s, &L, entry);
+        return;
+    }
     float u = L.u, cx = (float)s->W * 0.5f, cy = (float)s->H * 0.45f;
     float p = ui_ease_out_cubic(ui_clamp01(t / 0.30f));
     float rise = (1.0f - p) * 40.0f * u;

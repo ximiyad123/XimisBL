@@ -13,6 +13,8 @@ typedef enum {
     ICON_EXIT,
     ICON_MORE,
     ICON_TWRP,
+    ICON_POWER,
+    ICON_REBOOT,
     ICON_COUNT
 } IconId;
 
@@ -27,6 +29,9 @@ extern const uint8_t icon_mask_linux[ICON_MASK_SIZE * ICON_MASK_SIZE];
 
 /* TWRP logo, TeamWin artwork (src/icon_twrp.c). */
 extern const uint8_t icon_mask_twrp[ICON_MASK_SIZE * ICON_MASK_SIZE];
+
+extern const uint8_t icon_mask_power[ICON_MASK_SIZE * ICON_MASK_SIZE];
+extern const uint8_t icon_mask_reboot[ICON_MASK_SIZE * ICON_MASK_SIZE];
 
 /* Parse an icon name from entries.ini.  Returns 1 on success. */
 int icon_from_name(const char *name, IconId *out);

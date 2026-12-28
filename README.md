@@ -15,6 +15,12 @@ Copy the contents of `build/esp/` to the EFI system partition, then edit
 `\XimisBL\config.ini` and `\XimisBL\entries.ini`. Secure Boot must be off
 unless you sign the loader yourself.
 
+## Themes
+
+Set `theme` in `config.ini`: `monochrome` (default) or `ximi-crashdump`.
+The latter blinks white, waits 5 seconds, then redraws from the top.
+Its 8x16 VGA font comes from the Linux kernel (GPL-2.0).
+
 ## Controls
 
 | Input | Action |
@@ -22,10 +28,16 @@ unless you sign the loader yourself.
 | Up / Down (volume keys) | Move selection or scroll |
 | Enter (power on many phones) | Boot, or close the Information page |
 | I / F1 | Information page |
+| Power pressed twice | Information page |
 | Esc | Close page, cancel auto-boot |
 | Touch / mouse | Tap an entry to boot it, scroll, Back |
 
 Any key or tap cancels the auto-boot timer.
+
+## Autoboot
+
+Every `.efi` file in `\XimisBL\autoboot` is started before the menu appears, in
+name order (`10-i2c.efi` before `20-touch.efi`). Use it for DXE drivers.
 
 ## Command lines
 

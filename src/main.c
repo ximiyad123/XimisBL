@@ -7,6 +7,9 @@
 int _fltused = 0; /* referenced by PE/COFF builds that use floating point */
 #endif
 
+/* Longest gap between the two presses of a power double press. */
+#define DOUBLE_US 400000ULL
+
 #define SCAN_UP 0x01
 #define SCAN_DOWN 0x02
 #define SCAN_HOME 0x05
@@ -33,6 +36,7 @@ typedef struct {
     uint64_t wipe_start;
     int quit;
     int config_ok;
+    uint64_t enter_at; /* pending Enter press, 0 = none */
 
     /* pointer gesture */
     int down_hit;
@@ -46,6 +50,7 @@ typedef struct {
 } App;
 
 static BootConfig g_cfg;
+static BootConfig g_power; /* the Power Options submenu, shown like a boot menu */
 static App g_app;
 
 /* ---- helpers ----------------------------------------------------------- */
@@ -60,6 +65,7 @@ static void set_screen(App *a, int screen) {
     a->dirty = 1;
     a->down_hit = UI_HIT_NONE;
     a->dragging = 0;
+    a->enter_at = 0;
     a->ui.info_press = a->ui.back_press = 0.0f;
 }
 
@@ -71,14 +77,17 @@ static void cancel_timeout(App *a) {
 }
 
 static float max_list_scroll(const App *a) {
-    int m = g_cfg.entry_count - a->L.visible_rows;
+    int m = a->ui.cfg->entry_count - a->L.visible_rows;
     return m > 0 ? (float)m : 0.0f;
 }
 
 static void select_entry(App *a, int idx) {
-    int n = g_cfg.entry_count;
+    int count = a->ui.cfg->entry_count;
+    int n = count + (a->ui.power_menu ? 0 : 1); /* + the Power Options button */
     if (n <= 0) return;
     a->ui.selected = ((idx % n) + n) % n;
+    a->dirty = 1;
+    if (a->ui.selected >= count) return; /* the button does not scroll the list */
     if ((float)a->ui.selected < a->scroll_target) a->scroll_target = (float)a->ui.selected;
     if (a->ui.selected >= (int)a->scroll_target + a->L.visible_rows)
         a->scroll_target = (float)(a->ui.selected - a->L.visible_rows + 1);
@@ -161,6 +170,72 @@ static void wipe_compose(App *a) {
     }
 }
 
+static void flush_input(App *a) {
+    if (a->fw.conin) a->fw.conin->Reset(a->fw.conin, 0);
+    fw_reset_pointer(&a->fw);
+}
+
+/* ---- ximi-crashdump intro --------------------------------------------- */
+
+#define CRASH_FLASH_US 100000ULL  /* white blink */
+#define CRASH_DELAY_US 5000000ULL /* blink to first crashdump line */
+#define CRASH_DRAW_US 1200000ULL  /* top-to-bottom redraw */
+#define CRASH_STEPS 48            /* coarse bands give the laggy redraw */
+
+/* Returns 1 if a key or tap asked to skip the intro. */
+static int intro_skipped(App *a) {
+    EFI_INPUT_KEY key;
+    if (fw_read_key(&a->fw, &key)) return 1;
+    FwEvent ev[8];
+    int n = fw_poll_pointer(&a->fw, ev, 8, 1.5f * a->L.u);
+    for (int i = 0; i < n; i++)
+        if (ev[i].kind == FW_EV_DOWN) return 1;
+    return 0;
+}
+
+static void intro_fill(App *a, uint32_t rgb) {
+    Gfx g;
+    gfx_init(&g, a->fw.fb_w, a->fw.fb_h, a->fw.fb);
+    gfx_clear(&g, rgb);
+    fw_present(&a->fw, a->fw.fb, a->fw.fb_w, a->fw.fb_h);
+}
+
+static void crash_intro(App *a) {
+    wipe_end(a); /* this theme replaces the slide transition */
+    uint64_t start = fw_time_us();
+    int skip = 0;
+    intro_fill(a, 0xFFFFFFu);
+    while (!skip && fw_time_us() - start < CRASH_FLASH_US) {
+        skip = intro_skipped(a);
+        a->fw.bs->Stall(4000);
+    }
+    intro_fill(a, 0x000000u);
+    while (!skip && fw_time_us() - start < CRASH_DELAY_US) {
+        skip = intro_skipped(a);
+        a->fw.bs->Stall(4000);
+    }
+    start = fw_time_us();
+    while (!skip) {
+        uint64_t el = fw_time_us() - start;
+        if (el >= CRASH_DRAW_US) break;
+        int step = (int)(el * CRASH_STEPS / CRASH_DRAW_US) + 1;
+        int y = a->fw.fb_h * step / CRASH_STEPS;
+        Gfx g;
+        gfx_init(&g, a->fw.fb_w, a->fw.fb_h, a->fw.fb);
+        ui_render_menu(&g, &a->ui);
+        gfx_fill(&g, 0.0f, (float)y, (float)a->fw.fb_w, (float)(a->fw.fb_h - y), 0x000000u, 255);
+        fw_present(&a->fw, a->fw.fb, a->fw.fb_w, a->fw.fb_h);
+        skip = intro_skipped(a);
+        a->fw.bs->Stall(12000);
+    }
+    if (skip) {
+        cancel_timeout(a);
+        flush_input(a);
+    }
+    a->ui.entrance = 1.0f;
+    a->dirty = 1;
+}
+
 /* ---- configuration and booting ---------------------------------------- */
 
 static void show_message(App *a, const char *title, const char *subtitle, const char *hint) {
@@ -174,6 +249,8 @@ static void load_config(App *a) {
     a->msg_detail[0] = '\0';
     int rc = fw_load_config(&a->fw, &g_cfg, a->msg_err, sizeof(a->msg_err));
     a->config_ok = rc == 0;
+    ui_set_theme(a->config_ok ? g_cfg.theme : XBL_THEME_MONOCHROME);
+    update_display_info(a); /* list geometry depends on the theme */
     a->ui.warnings = g_cfg.issue_count;
     if (!a->config_ok) {
         /* Show the first parser notice: it usually explains the failure. */
@@ -196,14 +273,54 @@ static void load_config(App *a) {
     set_screen(a, SCR_MENU);
 }
 
-static void flush_input(App *a) {
-    if (a->fw.conin) a->fw.conin->Reset(a->fw.conin, 0);
-    fw_reset_pointer(&a->fw);
+static void show_list(App *a, const BootConfig *cfg, int power, int selected) {
+    a->ui.cfg = cfg;
+    a->ui.power_menu = power;
+    a->ui.selected = selected;
+    a->ui.sel_motion = (float)selected;
+    a->ui.scroll = a->scroll_target = 0.0f;
+    select_entry(a, selected);
+    a->ui.scroll = a->scroll_target;
+    a->ui.entrance = 0.0f;
+    set_screen(a, SCR_MENU);
+}
+
+static void enter_power(App *a) {
+    static const char *names[3] = {"Restart", "Shut Down", "Back"};
+    static const IconId icons[3] = {ICON_REBOOT, ICON_POWER, ICON_EXIT};
+    for (int i = 0; i < 3; i++) {
+        xstrlcpy(g_power.entries[i].name, names[i], sizeof(g_power.entries[i].name));
+        g_power.entries[i].icon = icons[i];
+    }
+    g_power.entry_count = 3;
+    show_list(a, &g_power, 1, 0);
+}
+
+static void leave_power(App *a) {
+    show_list(a, &g_cfg, 0, g_cfg.entry_count);
+}
+
+static void power_action(App *a) {
+    if (a->ui.selected == 2) {
+        leave_power(a);
+        return;
+    }
+    /* EfiResetCold = 0, EfiResetShutdown = 2 */
+    if (a->fw.rt && a->fw.rt->ResetSystem)
+        a->fw.rt->ResetSystem(a->ui.selected == 1 ? 2 : 0, EFI_SUCCESS, 0, NULL);
 }
 
 static void start_boot(App *a) {
     if (!a->config_ok || g_cfg.entry_count <= 0) return;
     cancel_timeout(a);
+    if (a->ui.power_menu) {
+        power_action(a);
+        return;
+    }
+    if (a->ui.selected >= g_cfg.entry_count) {
+        enter_power(a);
+        return;
+    }
     a->ui.pointer_visible = 0;
     set_screen(a, SCR_BOOT);
 }
@@ -232,6 +349,19 @@ static void enter_menu(App *a) {
     set_screen(a, SCR_MENU);
 }
 
+static void open_info(App *a) {
+    if (a->ui.selected >= a->ui.cfg->entry_count) a->ui.selected = 0;
+    a->ui.info_scroll = 0.0f;
+    set_screen(a, SCR_INFO);
+}
+
+/* Enter is held back for DOUBLE_US: a second press opens Information. */
+static void menu_enter(App *a) {
+    if (a->ui.power_menu) start_boot(a);
+    else if (a->enter_at && fw_time_us() - a->enter_at < DOUBLE_US) open_info(a);
+    else a->enter_at = fw_time_us();
+}
+
 static void on_key(App *a, uint16_t scan, uint16_t ch) {
     int enter = ch == '\r' || ch == '\n' || scan == SCAN_SUSPEND;
     a->dirty = 1;
@@ -243,14 +373,19 @@ static void on_key(App *a, uint16_t scan, uint16_t ch) {
     switch (a->screen) {
     case SCR_MENU:
         cancel_timeout(a);
+        if (enter) {
+            menu_enter(a);
+            break;
+        }
+        a->enter_at = 0;
         if (scan == SCAN_UP) select_entry(a, a->ui.selected - 1);
         else if (scan == SCAN_DOWN) select_entry(a, a->ui.selected + 1);
         else if (scan == SCAN_HOME || scan == SCAN_PAGE_UP) select_entry(a, 0);
-        else if (scan == SCAN_END || scan == SCAN_PAGE_DOWN) select_entry(a, g_cfg.entry_count - 1);
+        else if (scan == SCAN_END || scan == SCAN_PAGE_DOWN) select_entry(a, a->ui.cfg->entry_count - (a->ui.power_menu ? 1 : 0));
+        else if (scan == SCAN_ESC && a->ui.power_menu) leave_power(a);
         else if (scan == SCAN_F1 || ch == 'i' || ch == 'I') {
-            a->ui.info_scroll = 0.0f;
-            set_screen(a, SCR_INFO);
-        } else if (enter) start_boot(a);
+            open_info(a);
+        }
         break;
     case SCR_INFO:
         if (scan == SCAN_UP) scroll_info(a, -120.0f * a->L.u);
@@ -298,6 +433,13 @@ static void on_pointer(App *a, const FwEvent *e) {
         if (a->screen == SCR_MENU) {
             a->down_hit = ui_menu_hit(&a->ui, e->x, e->y);
             if (a->down_hit == UI_HIT_INFO) a->ui.info_press = 1.0f;
+            else if (a->down_hit != UI_HIT_NONE) {
+                /* Focus follows the finger at once, even if released elsewhere. */
+                a->enter_at = 0;
+                select_entry(a, a->down_hit == UI_HIT_POWER ? a->ui.cfg->entry_count
+                                                            : a->down_hit);
+                a->ui.sel_motion = (float)a->ui.selected; /* no slide */
+            }
         } else if (a->screen == SCR_INFO && ui_info_hit_back(&a->ui, e->x, e->y)) {
             a->down_hit = UI_HIT_INFO;
             a->ui.back_press = 1.0f;
@@ -329,10 +471,9 @@ static void on_pointer(App *a, const FwEvent *e) {
         if (a->screen == SCR_MENU && hit != UI_HIT_NONE &&
                    ui_menu_hit(&a->ui, e->x, e->y) == hit) {
             if (hit == UI_HIT_INFO) {
-                a->ui.info_scroll = 0.0f;
-                set_screen(a, SCR_INFO);
+                open_info(a);
             } else { /* tapping an entry boots it */
-                select_entry(a, hit);
+                select_entry(a, hit == UI_HIT_POWER ? a->ui.cfg->entry_count : hit);
                 start_boot(a);
             }
         } else if (a->screen == SCR_INFO && hit == UI_HIT_INFO &&
@@ -387,6 +528,11 @@ static void update(App *a, float dt) {
         }
         a->dirty |= approach(&a->ui.sel_motion, (float)a->ui.selected, dt);
         a->dirty |= approach(&a->ui.scroll, a->scroll_target, dt);
+        if (a->enter_at && fw_time_us() - a->enter_at >= DOUBLE_US) {
+            a->enter_at = 0;
+            start_boot(a);
+            break;
+        }
         if (a->ui.timeout_running) {
             a->ui.timeout_remaining -= dt;
             a->dirty = 1;
@@ -461,6 +607,13 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st) {
     flush_input(a);
     wipe_capture(a);
     load_config(a);
+    if (a->config_ok) { /* drivers first, so touch works in the menu */
+        fw_autoboot(&a->fw, &g_cfg);
+        a->ui.warnings = g_cfg.issue_count;
+        update_display_info(a);
+        flush_input(a);
+    }
+    if (a->config_ok && g_cfg.theme == XBL_THEME_XIMI_CRASHDUMP) crash_intro(a);
 
     uint64_t last = fw_time_us(), last_clock = 0;
     while (!a->quit) {

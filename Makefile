@@ -22,7 +22,7 @@ $(OUT): $(OBJS)
 
 # Ready-to-copy EFI system partition layout
 esp: $(OUT)
-	@mkdir -p $(BUILD)/esp/EFI/BOOT $(BUILD)/esp/XimisBL
+	@mkdir -p $(BUILD)/esp/EFI/BOOT $(BUILD)/esp/XimisBL/autoboot
 	cp $(OUT) $(BUILD)/esp/EFI/BOOT/BOOTAA64.EFI
 	cp config/config.ini config/entries.ini $(BUILD)/esp/XimisBL/
 

@@ -24,8 +24,12 @@ typedef struct {
     char cmdline[XBL_CMDLINE_CAP];
 } BootEntry;
 
+/* Hardcoded theme presets (config.ini "theme"). */
+enum { XBL_THEME_MONOCHROME, XBL_THEME_XIMI_CRASHDUMP };
+
 typedef struct {
     /* From config.ini */
+    int theme;
     int timeout_seconds;
     char default_name[XBL_NAME_CAP];
     int timeout_present;

@@ -112,6 +112,10 @@ int config_parse_main(BootConfig *cfg, const char *text) {
                 cfg->timeout_seconds = v;
             }
             cfg->timeout_present = 1;
+        } else if (xstrcmp(key, "theme") == 0) {
+            if (xstrcasecmp(val, "monochrome") == 0) cfg->theme = XBL_THEME_MONOCHROME;
+            else if (xstrcasecmp(val, "ximi-crashdump") == 0) cfg->theme = XBL_THEME_XIMI_CRASHDUMP;
+            else config_add_issue(cfg, "config.ini:%d: unknown theme '%s' (using monochrome)", line_no, val);
         } else if (xstrcmp(key, "default") == 0 || xstrcmp(key, "default_entry") == 0) {
             xstrlcpy(cfg->default_name, val, sizeof(cfg->default_name));
             cfg->default_present = 1;

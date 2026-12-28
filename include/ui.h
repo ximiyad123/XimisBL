@@ -5,13 +5,13 @@
 #include "config.h"
 #include "gfx.h"
 
-#define UI_VERSION "1.0.0"
 #define UI_ENTRANCE_DURATION 0.50f
 #define UI_BOOT_DURATION 0.90f    /* startup console slide */
 #define UI_BOOTING_DURATION 0.80f /* "Booting ..." screen */
 
 #define UI_HIT_NONE (-1)
 #define UI_HIT_INFO (-2)
+#define UI_HIT_POWER (-3)
 
 typedef struct {
     int W, H;
@@ -21,6 +21,7 @@ typedef struct {
     float margin;           /* outer page margin */
     float brand_y, brand_size;
 
+    XRect power_btn;        /* "Power Options", below the list */
     XRect info_btn;         /* hit box (larger than drawn circle) */
     float info_cx, info_cy, info_r;
 
@@ -61,6 +62,7 @@ typedef struct {
     float sel_motion;       /* continuous selection index for sliding chrome */
     float scroll;           /* continuous index of top visible row */
     float entrance;         /* 0..1 list entrance animation */
+    int power_menu;         /* cfg holds the Restart / Shut Down list */
     float info_press;       /* 0..1 info button pressed state */
     float back_press;       /* 0..1 info page back button pressed state */
     char clock[8];          /* "12:48" */
@@ -86,7 +88,18 @@ float ui_ease_in_cubic(float t);
 float ui_ease_in_out_cubic(float t);
 float ui_smoothstep(float t);
 
+/* Select the preset used by ui_layout and the renderers. */
+void ui_set_theme(int theme);
 void ui_layout(int width, int height, Layout *L);
+
+/* ximi-crashdump theme (ui_crashdump.c). booting is NULL on the menu. */
+void crashdump_layout(int width, int height, Layout *L);
+void crashdump_render(Gfx *g, const UiState *s, const Layout *L, const BootEntry *booting);
+void draw_icon(Gfx *g, IconId icon, float cx, float cy, float box, uint32_t rgb, uint32_t alpha);
+/* Returns the maximum scroll offset of the page. */
+float crashdump_render_info(Gfx *g, const UiState *s, const Layout *L);
+void crashdump_render_message(Gfx *g, const UiState *s, const char *title, const char *subtitle,
+                              const char *lines[], int line_count, const char *hint);
 
 /* Top-level screens */
 void ui_render_background(Gfx *g, int W, int H);

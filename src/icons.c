@@ -29,6 +29,12 @@ int icon_from_name(const char *name, IconId *out) {
     if (!xstrcasecmp(name, "twrp") || !xstrcasecmp(name, "teamwin")) {
         *out = ICON_TWRP; return 1;
     }
+    if (!xstrcasecmp(name, "power") || !xstrcasecmp(name, "shutdown")) {
+        *out = ICON_POWER; return 1;
+    }
+    if (!xstrcasecmp(name, "reboot") || !xstrcasecmp(name, "restart")) {
+        *out = ICON_REBOOT; return 1;
+    }
     return 0;
 }
 
@@ -42,6 +48,8 @@ const char *icon_name(IconId id) {
     case ICON_EXIT: return "exit";
     case ICON_MORE: return "more";
     case ICON_TWRP: return "twrp";
+    case ICON_POWER: return "power";
+    case ICON_REBOOT: return "reboot";
     default: return "question";
     }
 }
@@ -52,6 +60,8 @@ const uint8_t *icon_mask(IconId id) {
     case ICON_WINDOWS: return icon_mask_windows;
     case ICON_LINUX: return icon_mask_linux;
     case ICON_TWRP: return icon_mask_twrp;
+    case ICON_POWER: return icon_mask_power;
+    case ICON_REBOOT: return icon_mask_reboot;
     default: return 0;
     }
 }

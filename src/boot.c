@@ -159,72 +159,29 @@ void fw_refresh_display(Fw *fw) {
     }
 }
 
-static void convert_rgbx_row(uint32_t *dst, const uint32_t *src, int w) {
-    for (int x = 0; x < w; x++) {
-        uint32_t p = src[x];
-        dst[x] = ((p & 0xFF) << 16) | (p & 0xFF00) | ((p >> 16) & 0xFF);
-    }
-}
-
 void fw_present(Fw *fw, const uint32_t *pixels, int w, int h) {
-    if (!fw->gop || !fw->gop->Mode || !fw->gop->Mode->Info || !pixels) return;
-    EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE *mode = fw->gop->Mode;
-    if (w != fw->fb_w || h != fw->fb_h) return;
-    if (fw->pixfmt == PixelBltOnly || !fw->gop_base) {
-        if (!fw->blt_buf) return;
-        /* Canonical 0x00RRGGBB has the same little-endian byte order as
-         * EFI_GRAPHICS_OUTPUT_BLT_PIXEL (B, G, R, X). */
-        xmemcpy(fw->blt_buf, pixels, (size_t)w * h * 4);
-        fw->gop->Blt(fw->gop, (EFI_GRAPHICS_OUTPUT_BLT_PIXEL *)fw->blt_buf, EfiBltBufferToVideo,
-                     0, 0, 0, 0, (UINTN)w, (UINTN)h, (UINTN)w * 4);
-        return;
-    }
-    uint32_t stride = fw->pix_stride;
-    uint32_t *base = (uint32_t *)(uintptr_t)fw->gop_base;
-    switch (fw->pixfmt) {
-    case PixelBlueGreenRedReserved8BitPerColor:
-        for (int y = 0; y < h; y++) {
-            uint32_t *dst = base + (size_t)y * stride;
-            const uint32_t *src = pixels + (size_t)y * w;
-            if (stride == (uint32_t)w) xmemcpy(dst, src, (size_t)w * 4);
-            else xmemcpy(dst, src, (size_t)w * 4);
-        }
-        break;
-    case PixelRedGreenBlueReserved8BitPerColor:
-        for (int y = 0; y < h; y++) {
-            convert_rgbx_row(base + (size_t)y * stride, pixels + (size_t)y * w, w);
-        }
-        break;
-    case PixelBitMask: {
-        EFI_PIXEL_BITMASK m = fw->pixmask;
-        unsigned rs = 0, gs = 0, bs = 0;
-        uint32_t rm = m.RedMask, gm = m.GreenMask, bm = m.BlueMask;
-        while (rm && !(rm & 1)) { rm >>= 1; rs++; }
-        while (gm && !(gm & 1)) { gm >>= 1; gs++; }
-        while (bm && !(bm & 1)) { bm >>= 1; bs++; }
-        for (int y = 0; y < h; y++) {
-            uint32_t *dst = base + (size_t)y * stride;
-            const uint32_t *src = pixels + (size_t)y * w;
-            for (int x = 0; x < w; x++) {
-                uint32_t p = src[x];
-                uint32_t r = ((p >> 16) & 255) * rm / 255;
-                uint32_t g = ((p >> 8) & 255) * gm / 255;
-                uint32_t b = (p & 255) * bm / 255;
-                dst[x] = (r << rs) | (g << gs) | (b << bs);
-            }
-        }
-        break;
-    }
-    default:
-        for (int y = 0; y < h; y++) {
-            xmemcpy(base + (size_t)y * stride, pixels + (size_t)y * w, (size_t)w * 4);
-        }
-        break;
-    }
-    (void)mode;
+    if (!fw->gop || !pixels || w != fw->fb_w || h != fw->fb_h) return;
+    /* Always go through Blt so the firmware tracks video damage and flushes it;
+     * direct framebuffer writes leave stale artifacts on screen. Canonical
+     * 0x00RRGGBB matches the byte order of EFI_GRAPHICS_OUTPUT_BLT_PIXEL. */
+    fw->gop->Blt(fw->gop, (EFI_GRAPHICS_OUTPUT_BLT_PIXEL *)(uintptr_t)pixels,
+                 EfiBltBufferToVideo, 0, 0, 0, 0, (UINTN)w, (UINTN)h, (UINTN)w * 4);
 }
 
 /* ---- init -------------------------------------------------------------- */
+
+static void find_pointers(Fw *fw) {
+    EFI_SIMPLE_POINTER_PROTOCOL *sp = NULL;
+    if (!EFI_ERROR(fw->bs->LocateProtocol((EFI_GUID *)&gEfiSimplePointerProtocolGuid, NULL,
+                                          (VOID **)&sp))) {
+        fw->sptr = sp;
+    }
+    EFI_ABSOLUTE_POINTER_PROTOCOL *ap = NULL;
+    if (!EFI_ERROR(fw->bs->LocateProtocol((EFI_GUID *)&gEfiAbsolutePointerProtocolGuid, NULL,
+                                          (VOID **)&ap))) {
+        fw->aptr = ap;
+    }
+}
 
 int fw_init(Fw *fw, EFI_HANDLE image, EFI_SYSTEM_TABLE *st, char *err, size_t errcap) {
     xmemset(fw, 0, sizeof(*fw));
@@ -247,16 +204,7 @@ int fw_init(Fw *fw, EFI_HANDLE image, EFI_SYSTEM_TABLE *st, char *err, size_t er
     }
     if (!setup_display(fw, err, errcap)) return 0;
 
-    EFI_SIMPLE_POINTER_PROTOCOL *sp = NULL;
-    if (!EFI_ERROR(fw->bs->LocateProtocol((EFI_GUID *)&gEfiSimplePointerProtocolGuid, NULL,
-                                          (VOID **)&sp))) {
-        fw->sptr = sp;
-    }
-    EFI_ABSOLUTE_POINTER_PROTOCOL *ap = NULL;
-    if (!EFI_ERROR(fw->bs->LocateProtocol((EFI_GUID *)&gEfiAbsolutePointerProtocolGuid, NULL,
-                                          (VOID **)&ap))) {
-        fw->aptr = ap;
-    }
+    find_pointers(fw);
     return 1;
 }
 
@@ -645,4 +593,69 @@ int fw_boot_entry(Fw *fw, const BootEntry *e, char *err, size_t errcap, char *de
         return 1;
     }
     return 0;
+}
+
+/* ---- autoboot ---------------------------------------------------------- */
+
+#define AUTOBOOT_DIR "\\XimisBL\\autoboot"
+#define AUTOBOOT_MAX 32
+#define AUTOBOOT_NAME 96
+
+typedef EFI_STATUS (EFIAPI *ConnectFn)(EFI_HANDLE, EFI_HANDLE *, void *, BOOLEAN);
+
+void fw_autoboot(Fw *fw, BootConfig *cfg) {
+    static char names[AUTOBOOT_MAX][AUTOBOOT_NAME];
+    static UINT64 info_buf[128]; /* aligned room for one EFI_FILE_INFO */
+    int count = 0;
+    EFI_FILE_PROTOCOL *root = NULL, *dir = NULL;
+    if (!fw->cfg_fs || EFI_ERROR(fw->cfg_fs->OpenVolume(fw->cfg_fs, &root)) || !root) return;
+    CHAR16 dirw[XBL_PATH_CAP];
+    ascii_to_utf16(dirw, XBL_PATH_CAP, AUTOBOOT_DIR);
+    if (EFI_ERROR(root->Open(root, &dir, dirw, EFI_FILE_MODE_READ, 0)) || !dir) {
+        root->Close(root);
+        return; /* the folder is optional */
+    }
+    for (;;) {
+        UINTN size = sizeof(info_buf);
+        if (EFI_ERROR(dir->Read(dir, &size, info_buf)) || size == 0) break;
+        EFI_FILE_INFO *fi = (EFI_FILE_INFO *)info_buf;
+        if (fi->Attribute & 0x10) continue; /* directory */
+        char name[AUTOBOOT_NAME];
+        xutf16_to_ascii(name, sizeof(name), fi->FileName);
+        if (name[0] == '.' || !xendswith_ci(name, ".efi")) continue;
+        if (count >= AUTOBOOT_MAX) {
+            config_add_issue(cfg, "autoboot: more than %d files, rest ignored", AUTOBOOT_MAX);
+            break;
+        }
+        /* insertion sort, case-insensitive */
+        int i = count++;
+        for (; i > 0 && xstrcasecmp(name, names[i - 1]) < 0; i--)
+            xmemcpy(names[i], names[i - 1], AUTOBOOT_NAME);
+        xstrlcpy(names[i], name, AUTOBOOT_NAME);
+    }
+    dir->Close(dir);
+    root->Close(root);
+    if (!count) return;
+
+    for (int i = 0; i < count; i++) {
+        static BootEntry e;
+        char err[192], detail[320];
+        xmemset(&e, 0, sizeof(e));
+        xsnprintf(e.path, sizeof(e.path), "%s\\%s", AUTOBOOT_DIR, names[i]);
+        if (fw_boot_entry(fw, &e, err, sizeof(err), detail, sizeof(detail)))
+            config_add_issue(cfg, "autoboot: '%s' failed: %s", names[i], detail);
+    }
+
+    /* Let the new drivers bind to their devices, then look for input again. */
+    EFI_HANDLE *handles = NULL;
+    UINTN n = 0;
+    ConnectFn connect = (ConnectFn)fw->bs->ConnectController;
+    if (connect && !EFI_ERROR(fw->bs->LocateHandleBuffer(AllHandles, NULL, NULL, &n, &handles))) {
+        for (UINTN i = 0; i < n; i++) connect(handles[i], NULL, NULL, 1);
+        pool_free(fw, handles);
+    }
+    if (fw->bs->SetWatchdogTimer) fw->bs->SetWatchdogTimer(0, 0, 0, NULL);
+    find_pointers(fw);
+    fw_reset_pointer(fw);
+    fw_refresh_display(fw);
 }
