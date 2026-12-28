@@ -51,7 +51,9 @@ enum {
     SET_HIT_KEY_SPACE,
     SET_HIT_KEY_DEL,
     SET_HIT_KEY_DONE,
-    SET_HIT_KEY_CANCEL
+    SET_HIT_KEY_CANCEL,
+    SET_HIT_KEY_LEFT,
+    SET_HIT_KEY_RIGHT
 };
 
 typedef struct {
@@ -64,6 +66,7 @@ typedef struct {
     BootEntry entry_draft;
     int osk_target;
     int osk_len;
+    int osk_back;            /* characters to the right of the cursor */
     int osk_cap;
     int osk_shift;
     int osk_symbols;

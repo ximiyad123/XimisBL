@@ -479,7 +479,8 @@ static void settings_open_osk(App *a, int target) {
     SettingsState *st = &a->settings;
     st->osk_target = target;
     st->osk_shift = st->osk_symbols = 0;
-    st->osk_sel = 0;
+    st->osk_sel = 2; /* first digit, past the arrows */
+    st->osk_back = 0;
     st->message[0] = '\0';
     if (target == OSK_TIMEOUT) {
         xsnprintf(st->osk_buf, sizeof(st->osk_buf), "%d", st->draft.timeout_seconds);
@@ -498,14 +499,17 @@ static void settings_open_osk(App *a, int target) {
 static void osk_putc(SettingsState *st, char c) {
     if (st->osk_target == OSK_TIMEOUT && (c < '0' || c > '9')) return;
     if (st->osk_len >= st->osk_cap) return;
-    st->osk_buf[st->osk_len++] = c;
-    st->osk_buf[st->osk_len] = '\0';
+    int cur = st->osk_len - st->osk_back;
+    for (int i = st->osk_len; i >= cur; i--) st->osk_buf[i + 1] = st->osk_buf[i];
+    st->osk_buf[cur] = c;
+    st->osk_len++;
 }
 
 static void osk_backspace(SettingsState *st) {
-    if (st->osk_len > 0) {
+    int cur = st->osk_len - st->osk_back;
+    if (cur > 0) {
+        for (int i = cur - 1; i < st->osk_len; i++) st->osk_buf[i] = st->osk_buf[i + 1];
         st->osk_len--;
-        st->osk_buf[st->osk_len] = '\0';
     }
 }
 
@@ -819,6 +823,10 @@ static void settings_activate(App *a, int kind, int index) {
             osk_putc(st, ' ');
         } else if (kind == SET_HIT_KEY_DEL) {
             osk_backspace(st);
+        } else if (kind == SET_HIT_KEY_LEFT) {
+            if (st->osk_back < st->osk_len) st->osk_back++;
+        } else if (kind == SET_HIT_KEY_RIGHT) {
+            if (st->osk_back > 0) st->osk_back--;
         } else if (kind == SET_HIT_KEY_DONE) {
             settings_osk_done(a);
         } else if (kind == SET_HIT_KEY_CANCEL) {

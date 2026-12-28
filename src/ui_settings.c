@@ -179,7 +179,7 @@ static OskKey make_key(int kind, int ch, const char *label, float weight) {
 static int osk_build(const Layout *L, const SettingsState *st, OskKey *keys, float *tray_y) {
     float u = theme_unit(L);
     int timeout = st->osk_target == OSK_TIMEOUT;
-    int nrows = timeout ? 4 : 5;
+    int nrows = timeout ? 5 : 6; /* the first row is the cursor arrows */
     float gap = 12.0f * u;
     float row_h = (L->portrait ? 120.0f : 82.0f) * u;
     float bottom = crash_theme() ? (float)L->H * 0.92f : (float)L->H;
@@ -196,21 +196,25 @@ static int osk_build(const Layout *L, const SettingsState *st, OskKey *keys, flo
         OskKey row[16];
         int n = 0;
         float units = 10.0f; /* row width in key units; spare space is centred */
-        if (timeout) {
+        if (r == 0) {
+            if (timeout) units = 4.0f;
+            row[n++] = make_key(SET_HIT_KEY_LEFT, 0, "", units * 0.5f);
+            row[n++] = make_key(SET_HIT_KEY_RIGHT, 0, "", units * 0.5f);
+        } else if (timeout) {
             static const char *digits[3] = {"123", "456", "789"};
             units = 4.0f;
-            if (r < 3) {
+            if (r < 4) {
                 for (int i = 0; i < 3; i++)
-                    row[n++] = make_key(SET_HIT_KEY_CHAR, digits[r][i], 0, 1.0f);
-                if (r == 0) row[n++] = make_key(SET_HIT_KEY_DEL, 0, "", 1.0f);
-                else if (r == 1) row[n++] = make_key(SET_HIT_KEY_CANCEL, 0, "", 1.0f);
+                    row[n++] = make_key(SET_HIT_KEY_CHAR, digits[r - 1][i], 0, 1.0f);
+                if (r == 1) row[n++] = make_key(SET_HIT_KEY_DEL, 0, "", 1.0f);
+                else if (r == 2) row[n++] = make_key(SET_HIT_KEY_CANCEL, 0, "", 1.0f);
                 else row[n++] = make_key(SET_HIT_KEY_DONE, 0, "", 1.0f);
             } else {
                 row[n++] = make_key(SET_HIT_NONE, 0, "", 1.0f);
                 row[n++] = make_key(SET_HIT_KEY_CHAR, '0', 0, 1.0f);
                 row[n++] = make_key(SET_HIT_NONE, 0, "", 2.0f);
             }
-        } else if (r == 4) {
+        } else if (r == 5) {
             row[n++] = make_key(SET_HIT_KEY_LAYER, 0, st->osk_symbols ? "ABC" : "?123", 1.5f);
             row[n++] = make_key(SET_HIT_KEY_CANCEL, 0, "", 1.0f);
             row[n++] = make_key(SET_HIT_KEY_CHAR, ',', 0, 1.0f);
@@ -221,8 +225,8 @@ static int osk_build(const Layout *L, const SettingsState *st, OskKey *keys, flo
             static const char *letters[4] = {"1234567890", "qwertyuiop", "asdfghjkl", "/zxcvbnm"};
             static const char *symbols[4] = {"1234567890", "@#$_&-+()|", "=\\[]{}<>^~`",
                                              "/*\"':;!?%"};
-            const char *p = (st->osk_symbols ? symbols : letters)[r];
-            if (r == 3 && !st->osk_symbols) {
+            const char *p = (st->osk_symbols ? symbols : letters)[r - 1];
+            if (r == 4 && !st->osk_symbols) {
                 row[n++] = make_key(SET_HIT_KEY_SHIFT, 0, "", 1.25f);
                 units = 10.5f;
             }
@@ -231,12 +235,12 @@ static int osk_build(const Layout *L, const SettingsState *st, OskKey *keys, flo
                 if (st->osk_shift && !st->osk_symbols && c >= 'a' && c <= 'z') c = (char)(c - 32);
                 row[n++] = make_key(SET_HIT_KEY_CHAR, c, 0, 1.0f);
             }
-            if (r == 3) {
+            if (r == 4) {
                 float wd = st->osk_symbols ? 1.5f : 1.25f;
                 row[n++] = make_key(SET_HIT_KEY_DEL, 0, "", wd);
                 if (st->osk_symbols) units = 10.5f;
             }
-            if (r == 2 && st->osk_symbols) units = 11.0f;
+            if (r == 3 && st->osk_symbols) units = 11.0f;
         }
         float used = 0.0f;
         for (int i = 0; i < n; i++) used += row[i].weight;
@@ -303,9 +307,26 @@ static void key_glyph(Gfx *g, int kind, float cx, float cy, float s, uint32_t rg
         gfx_capsule(g, cx - s * 0.34f, cy, cx - s * 0.10f, cy + s * 0.24f, t * 1.3f, rgb, 255);
         gfx_capsule(g, cx - s * 0.10f, cy + s * 0.24f, cx + s * 0.36f, cy - s * 0.24f, t * 1.3f,
                     rgb, 255);
+    } else if (kind == SET_HIT_KEY_LEFT || kind == SET_HIT_KEY_RIGHT) {
+        float d = kind == SET_HIT_KEY_LEFT ? -1.0f : 1.0f, a = s * 0.24f;
+        gfx_capsule(g, cx - d * a * 0.5f, cy - a, cx + d * a * 0.5f, cy, t * 1.2f, rgb, 255);
+        gfx_capsule(g, cx + d * a * 0.5f, cy, cx - d * a * 0.5f, cy + a, t * 1.2f, rgb, 255);
     } else if (kind == SET_HIT_KEY_CANCEL) {
         draw_icon(g, ICON_EXIT, cx, cy, s * 0.85f, rgb, 255);
     }
+}
+
+/* The typed text with the caret in place; returns the caret's index. */
+static void xmemmove_(char *d, const char *s, size_t n) { /* forward copy, d <= s */
+    while (n--) *d++ = *s++;
+}
+
+static int caret_line(const SettingsState *st, char *out) {
+    int cur = st->osk_len - st->osk_back;
+    xmemcpy(out, st->osk_buf, (size_t)cur);
+    out[cur] = st->osk_back ? '|' : '_';
+    xmemcpy(out + cur + 1, st->osk_buf + cur, (size_t)st->osk_back + 1);
+    return cur;
 }
 
 static void draw_keyboard(Gfx *g, const UiState *s, const SettingsState *st, const Layout *L) {
@@ -347,6 +368,8 @@ static void draw_keyboard(Gfx *g, const UiState *s, const SettingsState *st, con
             else if (k->kind == SET_HIT_KEY_SHIFT) text = "SHIFT";
             else if (k->kind == SET_HIT_KEY_CANCEL) text = "BACK";
             else if (k->kind == SET_HIT_KEY_SPACE) text = "SPACE";
+            else if (k->kind == SET_HIT_KEY_LEFT) text = "<-";
+            else if (k->kind == SET_HIT_KEY_RIGHT) text = "->";
         }
         if (text[0]) {
             if (crash) {
@@ -392,9 +415,11 @@ static void render_crash(Gfx *g, const UiState *s, const SettingsState *st, cons
     if (st->page == SET_PAGE_OSK) {
         /* the typed text, with a cursor; keeps the tail visible */
         int cols = (int)((W - 4.0f * x) / (8.0f * title)) - 1;
-        int start = st->osk_len > cols ? st->osk_len - cols : 0;
         char line[XBL_CMDLINE_CAP + 2];
-        xsnprintf(line, sizeof(line), "%s_", st->osk_buf + start);
+        int cur = caret_line(st, line);
+        int start = cur > cols ? cur - cols : 0;
+        if ((int)xstrlen(line) > start + cols + 1) line[start + cols + 1] = '\0';
+        xmemmove_(line, line + start, xstrlen(line + start) + 1);
         crashdump_text(g, x, L->list_y, line, title, C_WHITE);
         if (st->message[0])
             crashdump_text(g, x, L->list_y + 70.0f * k, st->message, small, C_YELLOW);
@@ -480,12 +505,22 @@ static void render_mono(Gfx *g, const UiState *s, const SettingsState *st, const
         gfx_fill_round(g, x, fy, w, fh, L->row_radius, C_CARD, 255);
         gfx_stroke_round(g, x, fy, w, fh, L->row_radius, fmax_(1.2f, 1.4f * u), C_BORDER, 255);
         float ts = 0.9f * u;
-        int start = 0;
-        while (start < st->osk_len &&
-               text_width(&font_mono, st->osk_buf + start, ts, 0.2f) + 30.0f * u > w - 2.0f * L->row_pad)
-            start++;
         char disp[XBL_CMDLINE_CAP + 2];
-        xsnprintf(disp, sizeof(disp), "%s_", st->osk_buf + start);
+        int cur = caret_line(st, disp), start = 0;
+        float room = w - 2.0f * L->row_pad;
+        while (start < cur && text_width(&font_mono, disp + start, ts, 0.2f) > room) {
+            /* drop from the head only while the text before the cursor is too wide */
+            char keep = disp[cur + 1];
+            disp[cur + 1] = '\0';
+            int wide = text_width(&font_mono, disp + start, ts, 0.2f) > room;
+            disp[cur + 1] = keep;
+            if (!wide) break;
+            start++;
+        }
+        for (int n = (int)xstrlen(disp);
+             n > cur + 1 && text_width(&font_mono, disp + start, ts, 0.2f) > room;)
+            disp[--n] = '\0';
+        xmemmove_(disp, disp + start, xstrlen(disp + start) + 1);
         text_draw(g, &font_mono, x + L->row_pad,
                   fy + (fh - (float)font_mono.line_height * ts) * 0.5f, disp, ts, C_INK, 255, 0.2f);
         if (st->message[0])
